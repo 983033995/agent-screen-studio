@@ -1,0 +1,29 @@
+{
+  "name": "@agent-screen-studio/mcp-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "agent-screen-studio-mcp": "./dist/index.js",
+    "agent-screen-studio-export": "./dist/export-session.js"
+  },
+  "dependencies": {
+    "@agent-screen-studio/protocol": "workspace:*",
+    "@agent-screen-studio/planner": "workspace:*",
+    "@agent-screen-studio/renderer": "workspace:*",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.24.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test dist/mcp-server.test.js dist/audio-export.test.js"
+  }
+}

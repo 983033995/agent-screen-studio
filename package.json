@@ -1,0 +1,19 @@
+{
+  "name": "agent-screen-studio",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Agent-first macOS desktop screen recorder, semantic focus tracker, and auto-zoom video pipeline",
+  "type": "module",
+  "scripts": {
+    "build:native": "cd native && swift build",
+    "build:ts": "pnpm -r --workspace-concurrency=1 run build",
+    "build": "pnpm run build:native && pnpm run build:ts",
+    "build:app": "bash scripts/build-app.sh",
+    "test": "pnpm -r run test",
+    "smoke": "bash scripts/smoke-check.sh"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

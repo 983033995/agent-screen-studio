@@ -1,0 +1,36 @@
+name: MCP Client Integration
+description: Report compatibility issues or setup questions with an MCP host/client
+title: "[MCP]: "
+labels:
+  - mcp-client
+  - triage
+body:
+  - type: input
+    id: client
+    attributes:
+      label: MCP Client / Host Name & Version
+      placeholder: "Claude Desktop / Cursor / Antigravity / Custom SDK Client"
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: MCP Configuration (Redacted)
+      description: Paste the `mcpServers` JSON block (replace local usernames if needed).
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Tool Call Failure or Handshake Output
+      description: Include the tool name, input arguments, and JSON error returned by the Stdio MCP server.
+    validations:
+      required: true
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-flight Checks
+      options:
+        - label: "`check_permissions` returned `screenRecording: true` and `accessibility: true`"
+        - label: Verified paths inside `AgentScreenStudio.app` exist on this Mac

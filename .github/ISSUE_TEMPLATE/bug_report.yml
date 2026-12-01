@@ -1,0 +1,68 @@
+name: Bug Report
+description: Report a bug in Agent Screen Studio (App, CLI, MCP Server, Planner, or Renderer)
+title: "[Bug]: "
+labels:
+  - bug
+  - triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue! Please fill out the details below so maintainers can reproduce and fix it quickly.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Area
+      options:
+        - native-swift (agent-capture / ScreenCaptureKit / AX)
+        - macos-app (Desktop Studio / Menubar / Timeline Editor)
+        - mcp-server (Stdio MCP Tools)
+        - planner (Camera Plan & Timeline Compiler)
+        - renderer (FFmpeg Filtergraph & Export)
+        - packaging (App Bundle / Scripts)
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: macOS version, Apple Silicon / Intel chip, and app/commit version.
+      placeholder: "macOS 15.3 (arm64), v0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: permissions
+    attributes:
+      label: macOS Permissions Status
+      description: Output of Settings → Environment check or `agent-capture permissions`.
+      options:
+        - Both Screen Recording and Accessibility granted
+        - Only Screen Recording granted
+        - Only Accessibility granted
+        - Unknown / Not checked
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Exact commands, MCP tool calls, or UI actions.
+      placeholder: |
+        1. Start recording windowId ...
+        2. Call perform_action_with_focus ...
+        3. Observe error code ...
+    validations:
+      required: true
+  - type: textarea
+    id: actual_vs_expected
+    attributes:
+      label: Expected vs Actual Behavior
+      description: Describe what you expected and what actually happened.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Error Payload (Redacted)
+      description: Paste relevant JSON error codes (e.g. GEOMETRY_MAPPING_UNRESOLVED) or stderr logs. Please remove any personal file paths or secrets.
+      render: shell

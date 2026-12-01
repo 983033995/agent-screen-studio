@@ -1,0 +1,40 @@
+name: Feature Request
+description: Propose a new capability, camera preset, click effect, or editor tool
+title: "[Feature]: "
+labels:
+  - enhancement
+  - triage
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What workflow or pain point does this feature solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design / Behavior
+      description: Describe the expected UI, CLI flag, or MCP tool schema change.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Target Layer
+      options:
+        - macos-app / Clip Editor
+        - native-swift / Capture Engine
+        - mcp-server / Protocol Schema
+        - planner / Camera Motion
+        - renderer / Export & Click Effects
+        - Documentation / Examples
+    validations:
+      required: false
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution Willingness
+      options:
+        - label: I would like to submit a Pull Request for this feature
