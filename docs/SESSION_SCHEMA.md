@@ -33,7 +33,7 @@
 - `excludedBundleIds?: string[]`：`display` 模式下请求排除的应用 Bundle ID 列表
 - `durationUs?: number`：实际写入视频轨的微秒时长（`durationMs = ceil(durationUs / 1000)`）
 - `audioTracks?: { source: "system" | "microphone"; index: number }[]`：原片中独立音轨的映射。`index` 从 `0` 连续编号，仅计音频轨；两路都开启时系统声音在前，单路时该路编号为 `0`。每种来源至多一轨。`[]` 表示录制时两路都关闭；缺省表示旧会话，保留既有首轨导出行为。录音沿用采集流的呈现时间，以写入的首帧视频为零点。
-- `cameraTrack?: { mediaPath: "media/camera.mov"; startOffsetMs: number }`：可选的独立摄像头视频。摄像头文件从自己的首有效帧计时，`startOffsetMs` 是该帧相对屏幕视频首帧的非负毫秒偏移；剪切、重排与变速会将摄像头按相同源时间映射。缺省表示没有摄像头层。可选 `camera-layout.json` 使用 `{ schemaVersion: 1, size: 0.25, cornerRadius: 0.15, position: "bottomRight" }`；`size` 是最终画布宽度比例（0.12–0.5），`cornerRadius` 是摄像头框短边比例（0–0.5），位置可选 `topLeft`、`topRight`、`bottomLeft` 或 `bottomRight`。布局缺省时用示例默认值。屏幕脱敏遮罩只覆盖屏幕画面，不覆盖摄像头素材；摄像头需独立审片。
+- `cameraTrack?: { mediaPath: "media/camera.mov"; startOffsetMs: number }`：可选的独立摄像头视频。摄像头文件从自己的首有效帧计时，`startOffsetMs` 是该帧相对屏幕视频首帧的非负毫秒偏移；剪切、重排与变速会将摄像头按相同源时间映射。缺省表示没有摄像头层。可选 `camera-layout.json` 使用 `{ schemaVersion: 1, size: 0.25, cornerRadius: 0.15, position: "bottomRight", shape: "roundedRect" }`；`size` 是最终画布宽度比例（0.12–0.5），`cornerRadius` 是摄像头框短边比例（0–0.5），位置可选 `topLeft`、`topRight`、`bottomLeft` 或 `bottomRight`。新增的 `shape` 可设为 `"roundedRect"` 或 `"circle"`；旧布局缺少该字段时沿用圆角矩形。圆形布局先居中裁切摄像头源为正方形，再加圆形透明蒙版，不拉伸原画面。布局文件缺省时用示例默认值。屏幕脱敏遮罩只覆盖屏幕画面，不覆盖摄像头素材；摄像头需独立审片。
 - `anchorHostTimeNsStr?: string`：首帧锚点单调时钟纳秒的十进制字符串
 - `geometryEpochs?: GeometryEpochInfo[]`：录制期间几何版本序列（`display` 模式下固定仅包含 `geometryEpoch = 1`）：
   - `geometryEpoch: number`（从 `1` 开始单调递增）
@@ -115,11 +115,16 @@
    {"type":"audio_warning","source":"microphone","status":"interrupted"}
    ```
    `source` 为 `system` 或 `microphone`，`status` 为 `interrupted` 或 `resumed`。
-6. **摄像头状态行**（`ready` 之后；摄像头采集中断或恢复时）：
+6. **摄像头状态行**（可在摄像头预热时、录制中或封装时发生）：
    ```json
    {"type":"camera_warning","message":"摄像头已断开","interrupted":true}
    ```
    `interrupted: true` 表示摄像头画面暂时停止，`false` 表示采集恢复；`message` 是面向用户的说明。此事件不修改屏幕视频或已录制的摄像头片段。
+7. **预览不可用**（交互录制，可能早于 `ready`）：
+   ```json
+   {"type":"camera_preview_warning","message":"摄像头实时预览不可用；录制继续。"}
+   ```
+   只表示桌面预览不可用，不表示独立人像轨中断。预览帧不进入会话目录。
 
 ### 4.2 stdin 指令集
 

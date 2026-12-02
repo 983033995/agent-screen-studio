@@ -1269,6 +1269,13 @@ struct MainStudioView: View {
                 .opacity(session.editedVideoURL == nil ? 0.55 : 1.0)
             }
 
+            if session.missingRequestedCameraTrack {
+                Label("这次录制启用了摄像头，但会话中没有可用的人像轨道。屏幕原片已保留。", systemImage: "video.slash")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
             ZStack {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(Color.black)

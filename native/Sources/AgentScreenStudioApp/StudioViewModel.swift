@@ -52,6 +52,7 @@ final class StudioViewModel: ObservableObject {
     @Published var webcamRecordingLayout = StudioWebcamLayout.standard
     @Published var selectedWebcamLayout = StudioWebcamLayout.standard
     @Published private(set) var selectedSessionHasWebcam = false
+    let webcamPreviewFeed = StudioCameraLivePreviewFeed()
     @Published private(set) var interruptedAudio: Set<StudioAudioSource> = []
     let microphoneMeter = StudioMicrophoneMeter()
     @Published var autoFocusOnClick: Bool = true
@@ -118,6 +119,7 @@ final class StudioViewModel: ObservableObject {
     private var observerBox: NotificationObserverBox?
     private var webcamLayoutSaveTask: Task<Void, Never>?
     private var unsavedWebcamLayouts: [String: StudioWebcamLayout] = [:]
+    private var webcamPreviewWindow: StudioCameraLivePreviewWindow?
 
     init(
         startControlServer: Bool = true,
@@ -207,7 +209,14 @@ final class StudioViewModel: ObservableObject {
                 self?.handleAppDidBecomeActive()
             }
         }
-        observerBox = NotificationObserverBox([becomeActive, resignActive, didHide, didUnhide])
+        let willTerminate = center.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.stopWebcamLivePreview() }
+        }
+        observerBox = NotificationObserverBox([becomeActive, resignActive, didHide, didUnhide, willTerminate])
     }
 
     var filteredWindows: [StudioWindowInfo] {
@@ -265,6 +274,30 @@ final class StudioViewModel: ObservableObject {
                 statusBannerMessage = "读取摄像头列表失败：\(error.localizedDescription)"
             }
         }
+    }
+
+    var isWebcamPreviewWindowVisible: Bool { webcamPreviewWindow?.isVisible == true }
+    var isWebcamLivePreviewActive: Bool { webcamPreviewFeed.isActive }
+
+    func showWebcamPreviewWindow() {
+        webcamPreviewWindow?.showBeforeCaptureStarts()
+    }
+
+    private func prepareWebcamLivePreview() throws -> URL {
+        let directory = try webcamPreviewFeed.start()
+        let window = webcamPreviewWindow ?? StudioCameraLivePreviewWindow(feed: webcamPreviewFeed) { [weak self] in
+            self?.webcamRecordingLayout ?? .standard
+        }
+        webcamPreviewWindow = window
+        // The stable-title panel must exist before agent-capture starts so the
+        // display capture filter can exclude exactly this preview window.
+        window.showBeforeCaptureStarts()
+        return directory
+    }
+
+    private func stopWebcamLivePreview() {
+        webcamPreviewFeed.stop()
+        webcamPreviewWindow?.hide()
     }
 
     func saveSelectedWebcamLayout() {
@@ -672,7 +705,8 @@ final class StudioViewModel: ObservableObject {
         regionDisplay: StudioDisplayInfo? = nil, region: CGRect? = nil,
         requestedAudio: StudioCaptureAudioOptions? = nil,
         requestedCameraDeviceID: String? = nil,
-        cameraLayout: StudioWebcamLayout? = nil
+        cameraLayout: StudioWebcamLayout? = nil,
+        isProgrammatic: Bool = false
     ) {
         guard !recordingState.isBusy, !regionPicker.isPresented else { return }
         guard !microphoneMeter.isRunning else {
@@ -771,6 +805,21 @@ final class StudioViewModel: ObservableObject {
         activeCaptureMode = mode
         activeRegion = region
 
+        let cameraPreviewDirectory: URL?
+        if cameraDeviceID != nil && !isProgrammatic {
+            do {
+                cameraPreviewDirectory = try prepareWebcamLivePreview()
+            } catch {
+                webcamPreviewFeed.stop()
+                webcamPreviewWindow?.hide()
+                cameraPreviewDirectory = nil
+                statusBannerMessage = "实时预览不可用，摄像头与屏幕录制仍将继续：\(error.localizedDescription)"
+            }
+        } else {
+            stopWebcamLivePreview()
+            cameraPreviewDirectory = nil
+        }
+
         do {
             let controller = try ActiveCaptureSessionController(
                 agentCaptureURL: agentCaptureURL,
@@ -780,6 +829,7 @@ final class StudioViewModel: ObservableObject {
                 hideCursor: !captureSystemCursor,
                 audio: requestedAudio ?? StudioCaptureAudioOptions(system: recordSystemAudio, microphoneID: recordMicrophoneID),
                 cameraDeviceID: cameraDeviceID,
+                cameraPreviewDirectory: cameraPreviewDirectory,
                 onReady: { [weak self] sessionId, _, _ in
                     self?.handleSessionReady(sessionId: sessionId, windowTitle: targetTitle)
                     if cameraDeviceID != nil {
@@ -800,15 +850,22 @@ final class StudioViewModel: ObservableObject {
                 },
                 onCameraWarning: { [weak self] message, interrupted in
                     guard let self, activeSessionDir == outDir else { return }
+                    webcamPreviewFeed.receiveCameraWarning(message, interrupted: interrupted)
                     if interrupted {
-                        statusBannerMessage = "摄像头中断：\(message)。屏幕录制继续；请停止后检查画中画素材。"
+                        statusBannerMessage = "摄像头中断：\(message)。屏幕录制继续。"
                     } else {
-                        statusBannerMessage = "摄像头已恢复：\(message)"
+                        statusBannerMessage = message
                     }
+                },
+                onCameraPreviewWarning: { [weak self] message in
+                    guard let self, activeSessionDir == outDir else { return }
+                    webcamPreviewFeed.receivePreviewWarning(message)
+                    statusBannerMessage = message
                 }
             )
             activeController = controller
         } catch {
+            stopWebcamLivePreview()
             recordingState = .idle
             activeController = nil
             activeSessionDir = nil
@@ -1141,6 +1198,7 @@ final class StudioViewModel: ObservableObject {
 
     private func cleanupActiveSession() {
         interruptedAudio = []
+        stopWebcamLivePreview()
         if let controller = activeController {
             stopTimerAndMonitors(controller: controller)
         }
@@ -1606,7 +1664,8 @@ final class StudioViewModel: ObservableObject {
                 maxPixelWidth: body.maxPixelWidth ?? 3840,
                 requestedAudio: StudioCaptureAudioOptions(system: body.systemAudio ?? false, microphoneID: body.microphoneID),
                 requestedCameraDeviceID: requestedCameraDeviceID,
-                cameraLayout: requestedCameraDeviceID == nil ? nil : .standard
+                cameraLayout: requestedCameraDeviceID == nil ? nil : .standard,
+                isProgrammatic: true
             )
             if case .idle = recordingState, !pendingReadyContinuations.isEmpty {
                 let pending = pendingReadyContinuations

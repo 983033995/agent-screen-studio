@@ -99,6 +99,11 @@ struct RecordCameraWarningMessage: Encodable, Sendable {
     let interrupted: Bool
 }
 
+struct RecordCameraPreviewWarningMessage: Encodable, Sendable {
+    let type = "camera_preview_warning"
+    let message: String
+}
+
 enum RecordAudioStatus: String, Codable, Sendable {
     case interrupted
     case resumed

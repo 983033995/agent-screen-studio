@@ -864,6 +864,26 @@ private struct StudioWebcamLayoutPanel: View {
                 .aspectRatio(16 / 9, contentMode: .fit)
                 .accessibilityLabel("摄像头画中画布局预览")
 
+            HStack(spacing: 6) {
+                ForEach(StudioWebcamShape.allCases) { shape in
+                    Button {
+                        layout.shape = shape
+                    } label: {
+                        Text(shape.title)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(layout.shape == shape ? StudioDesign.actionBlue.opacity(isDarkMode ? 0.22 : 0.12) : well)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(shape.title)
+                    .accessibilityAddTraits(layout.shape == shape ? .isSelected : [])
+                }
+            }
+
             VStack(alignment: .leading, spacing: 3) {
                 HStack {
                     Text("大小").font(.system(size: 10.5)).foregroundStyle(secondaryText)
@@ -879,6 +899,12 @@ private struct StudioWebcamLayoutPanel: View {
                 }
                 Slider(value: $layout.cornerRadius, in: 0...0.50, step: 0.025)
                     .controlSize(.small)
+                    .disabled(layout.shape == .circle)
+                if layout.shape == .circle {
+                    Text("圆形保持 1:1，原始画面会居中裁切")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(secondaryText)
+                }
             }
 
             HStack(spacing: 6) {
@@ -934,17 +960,38 @@ private struct StudioWebcamLayoutPanel: View {
                         }
                         .foregroundStyle(secondaryText.opacity(0.8))
                     }
-                RoundedRectangle(cornerRadius: min(bubbleHeight, bubbleWidth) * layout.normalized.cornerRadius, style: .continuous)
-                    .fill(LinearGradient(colors: [Color.indigo.opacity(0.9), Color.purple.opacity(0.9)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .overlay {
-                        Image(systemName: "person.crop.rectangle.fill")
-                            .font(.system(size: min(20, bubbleWidth * 0.28), weight: .regular))
-                            .foregroundStyle(.white.opacity(0.95))
-                    }
-                    .frame(width: bubbleWidth, height: bubbleHeight)
+                cameraBubble(width: bubbleWidth, height: bubbleHeight)
                     .padding(geometry.size.width * 0.025)
             }
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+    }
+
+    @ViewBuilder
+    private func cameraBubble(width: CGFloat, height: CGFloat) -> some View {
+        let artwork = LinearGradient(
+            colors: [Color.indigo.opacity(0.9), Color.purple.opacity(0.9)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        if layout.shape == .circle {
+            Circle()
+                .fill(artwork)
+                .overlay {
+                    Image(systemName: "person.crop.circle.fill")
+                        .font(.system(size: min(20, width * 0.28), weight: .regular))
+                        .foregroundStyle(.white.opacity(0.95))
+                }
+                .frame(width: width, height: width)
+        } else {
+            RoundedRectangle(cornerRadius: min(height, width) * layout.normalized.cornerRadius, style: .continuous)
+                .fill(artwork)
+                .overlay {
+                    Image(systemName: "person.crop.rectangle.fill")
+                        .font(.system(size: min(20, width * 0.28), weight: .regular))
+                        .foregroundStyle(.white.opacity(0.95))
+                }
+                .frame(width: width, height: height)
         }
     }
 

@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreImage
 import CoreMedia
 import CoreVideo
@@ -8,6 +9,23 @@ struct SelfTestCaseResult: Codable, Sendable {
     let name: String
     let passed: Bool
     let detail: String?
+}
+
+private final class CameraPreviewSampleCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored = 0
+
+    func increment() {
+        lock.lock()
+        stored += 1
+        lock.unlock()
+    }
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
 }
 
 struct SelfTestReport: Codable, Sendable {
@@ -110,12 +128,124 @@ enum SelfTester {
         }
 
         let screenPTS = CMTime(value: 100, timescale: 100)
+        try expect(CaptureCameraTimeline.isAtOrAfterScreenAnchor(cameraPTS: screenPTS, screenPTS: screenPTS),
+                   "A camera sample exactly at the screen anchor is writable")
+        try expect(!CaptureCameraTimeline.isAtOrAfterScreenAnchor(
+            cameraPTS: CMTime(value: 99, timescale: 100), screenPTS: screenPTS
+        ), "Camera preroll before the screen anchor must be dropped")
+        try expect(!CaptureCameraTimeline.isAtOrAfterScreenAnchor(cameraPTS: screenPTS, screenPTS: nil),
+                   "Camera samples received before the screen anchor must be preview-only")
         try expect(CaptureCameraTimeline.offsetMs(cameraPTS: CMTime(value: 225, timescale: 100), screenPTS: screenPTS) == 1_250,
                    "Camera offset must use the source clock delta in milliseconds")
-        try expect(CaptureCameraTimeline.offsetMs(cameraPTS: CMTime(value: 99, timescale: 100), screenPTS: screenPTS) == 0,
-                   "A tiny timestamp lead must safely round down to a nonnegative camera offset")
-        try expect(CaptureCameraTimeline.offsetMs(cameraPTS: CMTime(value: 97, timescale: 100), screenPTS: screenPTS) == nil,
-                   "A camera track materially before the screen anchor must be rejected")
+        try expect(CaptureCameraTimeline.offsetMs(cameraPTS: screenPTS, screenPTS: screenPTS) == 0,
+                   "The first video frame maps to exactly zero")
+        try expect(CaptureCameraTimeline.offsetMs(cameraPTS: CMTime(value: 99, timescale: 100), screenPTS: screenPTS) == nil,
+                   "A pre-anchor camera frame cannot create a track with a negative start")
+        try expect(CaptureCameraTimeline.hostTime(cameraPTS: .invalid, synchronizationClock: CMClockGetHostTimeClock()) == nil,
+                   "Invalid camera timestamps must not enter the host clock timeline")
+        let hostClock = CMClockGetHostTimeClock()
+        let now = CMClockGetTime(hostClock)
+        try expect(CaptureCameraTimeline.hostTime(cameraPTS: now, synchronizationClock: hostClock) == now,
+                   "Camera timestamps already on the host clock remain unchanged")
+        try expect(CaptureCameraFormatPolicy.selectedPixelFormat(from: [
+            kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        ]) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                   "Use the preferred compatible bi-planar format")
+        try expect(CaptureCameraFormatPolicy.selectedPixelFormat(from: [kCVPixelFormatType_32BGRA]) == kCVPixelFormatType_32BGRA,
+                   "Fall back to a supported RGB camera format")
+        try expect(CaptureCameraFormatPolicy.selectedPixelFormat(from: [0x12345678]) == nil,
+                   "Leave output format negotiation to AVFoundation when no preferred format is available")
+        try expect(CaptureCameraRecoveryPolicy.delaySeconds(after: 1) == 0.5 &&
+                   CaptureCameraRecoveryPolicy.delaySeconds(after: 2) == 1.0 &&
+                   CaptureCameraRecoveryPolicy.delaySeconds(after: 3) == 2.0 &&
+                   CaptureCameraRecoveryPolicy.delaySeconds(after: 4) == nil,
+                   "Automatic recovery must be bounded with exponential delays")
+    }
+
+    private static func testCameraRecorderSyntheticSampleAndMovie() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ass-camera-writer-selftest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let output = root.appendingPathComponent("camera.mov")
+        let previewCount = CameraPreviewSampleCount()
+        let hostClock = CMClockGetHostTimeClock()
+        let recorder = CaptureCameraRecorder(
+            testOutputURL: output,
+            synchronizationClock: hostClock,
+            onPreviewSample: { _ in previewCount.increment() },
+            warning: { _ in }
+        )
+        let screenAnchor = CMClockGetTime(hostClock)
+        recorder.anchorToScreenFirstFrame(screenAnchor)
+
+        func makeSample(at pts: CMTime) throws -> CMSampleBuffer {
+            let width = 64
+            let height = 48
+            var pixelBuffer: CVPixelBuffer?
+            let attributes = [kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()] as CFDictionary
+            let status = CVPixelBufferCreate(
+                kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attributes, &pixelBuffer
+            )
+            guard status == kCVReturnSuccess, let pixelBuffer,
+                  CVPixelBufferLockBaseAddress(pixelBuffer, []) == kCVReturnSuccess,
+                  let base = CVPixelBufferGetBaseAddress(pixelBuffer)?.assumingMemoryBound(to: UInt8.self) else {
+                throw AssertionFailure(message: "Could not allocate and lock synthetic camera pixels")
+            }
+            for row in 0..<height {
+                for column in 0..<width {
+                    let offset = row * CVPixelBufferGetBytesPerRow(pixelBuffer) + column * 4
+                    base[offset] = 0x40
+                    base[offset + 1] = 0x80
+                    base[offset + 2] = 0xD0
+                    base[offset + 3] = 0xFF
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+
+            var format: CMVideoFormatDescription?
+            guard CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &format
+            ) == noErr, let format else {
+                throw AssertionFailure(message: "Could not create synthetic camera format")
+            }
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: 30),
+                presentationTimeStamp: pts,
+                decodeTimeStamp: .invalid
+            )
+            var sample: CMSampleBuffer?
+            guard CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pixelBuffer,
+                formatDescription: format,
+                sampleTiming: &timing,
+                sampleBufferOut: &sample
+            ) == noErr, let sample else {
+                throw AssertionFailure(message: "Could not create synthetic camera sample buffer")
+            }
+            return sample
+        }
+
+        let preroll = try makeSample(at: CMTimeSubtract(screenAnchor, CMTime(value: 1, timescale: 30)))
+        await recorder.appendSyntheticSampleForSelfTest(preroll)
+        try expect(previewCount.value == 0, "Pre-anchor pixels must not be published as recorded live video")
+        try expect(!FileManager.default.fileExists(atPath: output.path), "Preroll must not create a camera movie")
+
+        for index in 0..<12 {
+            let pts = CMTimeAdd(screenAnchor, CMTime(value: Int64(index), timescale: 30))
+            await recorder.appendSyntheticSampleForSelfTest(try makeSample(at: pts))
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let track = await recorder.stop(screenFirstPTS: screenAnchor, timeout: 4)
+        try expect(track?.mediaPath == "media/camera.mov", "Accepted synthetic frames must produce cameraTrack")
+        try expect(track?.startOffsetMs == 0, "The first accepted video frame must align to the screen anchor")
+        try expect(previewCount.value > 0, "The live preview callback must run only after a writer append")
+        let asset = AVURLAsset(url: output)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        let duration = try await asset.load(.duration)
+        try expect(tracks.count == 1 && duration.seconds > 0.1, "The production writer must produce a readable camera.mov")
     }
 
     private static func testCameraStopDeadlineResolvesBeforeHungQueueAndOnlyOnce() async throws {
@@ -167,6 +297,8 @@ enum SelfTester {
         ]
 
         let asyncCases: [(String, () async throws -> Void)] = [
+            ("camera_preview_publisher_synthetic_sample_no_device", CameraPreviewPublisherSelfTest.run),
+            ("camera_recorder_synthetic_sample_anchor_preview_and_movie", testCameraRecorderSyntheticSampleAndMovie),
             ("camera_stop_deadline_precedes_hung_queue_and_resolves_once", testCameraStopDeadlineResolvesBeforeHungQueueAndOnlyOnce),
             ("pending_geometry_blocks_input_until_frame_commits", testPendingGeometryUntilFrameCommits),
             ("interleaved_stale_frame_preserves_newer_pending_geometry", testInterleavedStaleFramePreservesPending),

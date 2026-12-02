@@ -17,7 +17,7 @@ import { compileAudioTimelineFilters } from "./audio-timeline.js";
 export { RendererError, type RendererErrorCode } from "./errors.js";
 export { CLICK_EFFECT_STYLES, resolveClickEffectStyle } from "./click-effects.js";
 export { buildTimelineProject } from "./timeline.js";
-export { applyCameraOverlayToRecipe, compileCameraOverlayFilters, type CameraOverlayFilters, type CameraOverlayLayoutV1, type CameraOverlayPosition } from "./camera-overlay.js";
+export { applyCameraOverlayToRecipe, compileCameraOverlayFilters, type CameraOverlayFilters, type CameraOverlayLayoutV1, type CameraOverlayPosition, type CameraOverlayShape } from "./camera-overlay.js";
 
 export type ExtendedSessionManifest = SessionManifest & {
   durationUs?: number;

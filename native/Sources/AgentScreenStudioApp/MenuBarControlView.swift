@@ -356,6 +356,23 @@ struct MenuBarControlView: View {
                 .monospacedDigit()
                 .foregroundStyle(palette.surfaceTextSecondary)
 
+            if viewModel.isWebcamLivePreviewActive {
+                HStack(spacing: 8) {
+                    Label(viewModel.webcamPreviewFeed.status, systemImage: "video")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.surfaceTextSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 2)
+                    if !viewModel.isWebcamPreviewWindowVisible {
+                        Button("显示预览") { viewModel.showWebcamPreviewWindow() }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.systemBlueAccent)
+                    }
+                }
+            }
+
             HStack(spacing: 8) {
                 Button {
                     viewModel.markQuickFocusAtCenterOrCursor()

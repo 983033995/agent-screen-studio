@@ -50,6 +50,10 @@ function isGreen([r, g, b]: number[]): boolean {
   return g > r * 1.5 && g > b * 1.3;
 }
 
+function isBlue([r, g, b]: number[]): boolean {
+  return b > r * 1.5 && b > g * 1.35;
+}
+
 function makeRecipe(screenPath: string, outputPath: string): FFmpegRecipe {
   return buildFFmpegRecipe({
     manifest: { ...manifest, cameraTrack: undefined },
@@ -137,4 +141,61 @@ test("camera overlay validates layout ranges and does not create a camera input 
   await assert.rejects(() => applyCameraOverlayToRecipe(
     recipe, timeline, os.tmpdir(), { ...manifest, cameraTrack: { mediaPath: "../../private.mov", startOffsetMs: 0 } }, FFPROBE_BIN,
   ), RendererError);
+});
+
+test("circle overlay center-crops a non-square camera frame without distorting its content", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "renderer-camera-circle-"));
+  const mediaDir = path.join(dir, "media");
+  fs.mkdirSync(mediaDir, { recursive: true });
+  const screenPath = path.join(mediaDir, "screen.mp4");
+  const cameraPath = path.join(mediaDir, "camera.mov");
+  const outputPath = path.join(dir, "output.mp4");
+  try {
+    run(FFMPEG_BIN, [
+      "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=640x360:r=30:d=2",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-y", screenPath,
+    ]);
+    // A 100x100 blue square sits inside a 4:3 green frame. Center-cropping the
+    // 4:3 source to 1:1 should leave this square visibly square in the final circle.
+    run(FFMPEG_BIN, [
+      "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+      "color=c=green:s=320x240:r=30:d=1,drawbox=x=110:y=70:w=100:h=100:color=blue:t=fill",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-y", cameraPath,
+    ]);
+    fs.writeFileSync(path.join(dir, "camera-layout.json"), JSON.stringify({
+      schemaVersion: 1, size: 0.25, cornerRadius: 0.15, position: "bottomRight", shape: "circle",
+    }));
+    const recipe = await applyCameraOverlayToRecipe(
+      makeRecipe(screenPath, outputPath), timeline, dir, manifest, FFPROBE_BIN,
+    );
+    assert.ok(recipe.filterGraph?.includes("force_original_aspect_ratio=increase,crop=160:160"));
+    assert.ok(recipe.filterGraph?.includes("min(W,H)*0.5"));
+    run(FFMPEG_BIN, recipe.args);
+
+    const rgb = run(FFMPEG_BIN, [
+      "-hide_banner", "-loglevel", "error", "-ss", "0.5", "-i", outputPath,
+      "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+    ]);
+    const left = 471, top = 191;
+    assert.ok(!isGreen(pixelAt(rgb, left + 2, top + 2)), "circle corner should reveal the screen below");
+    assert.ok(isGreen(pixelAt(rgb, left + 80, top + 2)), "top center of the circle should remain visible");
+    assert.ok(isBlue(pixelAt(rgb, left + 80, top + 80)), "center of the camera frame should be visible");
+
+    let minX = 640, minY = 360, maxX = -1, maxY = -1;
+    for (let y = top; y < top + 160; y++) {
+      for (let x = left; x < left + 160; x++) {
+        if (!isBlue(pixelAt(rgb, x, y))) continue;
+        minX = Math.min(minX, x); minY = Math.min(minY, y);
+        maxX = Math.max(maxX, x); maxY = Math.max(maxY, y);
+      }
+    }
+    const squareWidth = maxX - minX + 1;
+    const squareHeight = maxY - minY + 1;
+    assert.ok(Math.abs(squareWidth - squareHeight) <= 3,
+      `source square must stay square after 4:3 center crop, got ${squareWidth}x${squareHeight}`);
+    assert.ok(squareWidth >= 60 && squareWidth <= 74,
+      `center-cropped square should retain expected scale, got ${squareWidth} pixels`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -982,7 +982,11 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         }
     }
 
-    func start(audio options: CaptureAudioOptions = .init(), cameraDeviceID: String? = nil) async throws -> RecordReadyMessage {
+    func start(
+        audio options: CaptureAudioOptions = .init(),
+        cameraDeviceID: String? = nil,
+        cameraPreviewPublisher: CameraPreviewPublisher? = nil
+    ) async throws -> RecordReadyMessage {
         guard CGPreflightScreenCaptureAccess() else {
             closeEventsHandleLoggingFailure(context: "permission_denied")
             throw CaptureEngineError.permissionDenied("Screen Recording permission is not granted")
@@ -994,11 +998,21 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         }
         if let cameraDeviceID {
             let device = try await CaptureCameras.authorize(cameraDeviceID)
+            let previewHandler: (@Sendable (CMSampleBuffer) -> Void)?
+            if let publisher = cameraPreviewPublisher {
+                previewHandler = { sampleBuffer in publisher.submit(sampleBuffer) }
+            } else {
+                previewHandler = nil
+            }
             cameraRecorder = try CaptureCameraRecorder(
                 device: device,
                 outputURL: outDir.appendingPathComponent("media/camera.mov"),
+                onPreviewSample: previewHandler,
                 warning: { JSONOut.emitLine($0) }
             )
+            // Warm the single camera session before SCStream starts so its first
+            // buffered frame is available for a low-latency UI preview.
+            cameraRecorder?.beginCapture()
         }
 
         let filter: SCContentFilter
@@ -1061,10 +1075,26 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             let excludedApps = content.applications.filter { app in
                 excludedBundleIdSet.contains(app.bundleIdentifier)
             }
+            // For application exclusion, ScreenCaptureKit *inverts* the rule for each
+            // exception window. Adding a window of an already excluded app would
+            // show it. Keep ordinary Studio windows capturable when the user wants.
+            var previewExceptions: [SCWindow] = []
+            if let cameraPreviewPublisher,
+               !excludedApps.contains(where: { $0.processID == getppid() }) {
+                previewExceptions = content.windows.filter {
+                    $0.owningApplication?.processID == getppid()
+                        && $0.title == "Agent Screen Studio Camera Preview"
+                }
+                if previewExceptions.isEmpty {
+                    // A missing window cannot be excluded. Keep recording both tracks
+                    // but never display identifiable frames over this display capture.
+                    cameraPreviewPublisher.disable()
+                }
+            }
             let displayFilter = SCContentFilter(
                 display: scDisplay,
                 excludingApplications: excludedApps,
-                exceptingWindows: []
+                exceptingWindows: previewExceptions
             )
             let liveDisplay = WindowInspector.findDisplay(displayId: targetDisplay.displayId, includeScreenInfo: true) ?? targetDisplay
             let resolvedCaptureBounds: RectBox
@@ -2596,6 +2626,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
                 return
             }
             if audio.isEnabled { lastAudioVideoBuffer = bufferToAppend }
+            cameraRecorder?.anchorToScreenFirstFrame(pts)
 
             withStateLock {
                 self.sessionStarted = true
@@ -2623,7 +2654,6 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
                     )
                 ]
             }
-            cameraRecorder?.beginCapture()
             resolveReadyIfPossible()
             return
         }

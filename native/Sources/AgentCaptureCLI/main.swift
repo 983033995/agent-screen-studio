@@ -13,11 +13,11 @@ private func printHelp() {
       agent-capture list-cameras --json
       agent-capture inspect-ax --pid <pid> [--window-id <id>] [--query <text>] [--max-depth <n>] [--limit <n>]
       agent-capture act --action <move|click|right_click|type|scroll> [--x <num> --y <num>] [--text <str>] [--delta-y <num>] [--duration-ms <num>]
-      agent-capture record --window-id <id> --out <session-dir> [--fps 60] [--hide-cursor true|false] [--duration <sec>] [--camera-device <id>]
-      agent-capture record --display-id <id> --out <session-dir> [--region <x,y,w,h>] [--exclude-bundle-id <id>]... [--max-pixel-width 3840] [--fps 60] [--hide-cursor true|false] [--duration <sec>] [--camera-device <id>]
+      agent-capture record --window-id <id> --out <session-dir> [--fps 60] [--hide-cursor true|false] [--duration <sec>] [--camera-device <id>] [--camera-preview-dir <private-temp-dir>]
+      agent-capture record --display-id <id> --out <session-dir> [--region <x,y,w,h>] [--exclude-bundle-id <id>]... [--max-pixel-width 3840] [--fps 60] [--hide-cursor true|false] [--duration <sec>] [--camera-device <id>] [--camera-preview-dir <private-temp-dir>]
       agent-capture self-test
 
-    Audio and camera are off by default. Add --system-audio and/or --microphone <device-id> to record audio; add --camera-device <id> for a separate camera track.
+    Audio and camera are off by default. Add --system-audio and/or --microphone <device-id> to record audio; add --camera-device <id> for a separate camera track. --camera-preview-dir is only for an interactive desktop preview and requires --camera-device.
     """
     Swift.print(text)
 }
@@ -40,6 +40,7 @@ struct RecordCliOptions: Sendable, Equatable {
     let durationSec: Double
     var audio = CaptureAudioOptions()
     var cameraDeviceID: String? = nil
+    var cameraPreviewDirectory: String? = nil
 }
 
 struct RecordCliParseError: Error, Equatable, Sendable {
@@ -58,6 +59,7 @@ func parseRecordCliArgs(_ args: [String]) -> Result<RecordCliOptions, RecordCliP
     var durationSec = 0.0
     var audio = CaptureAudioOptions()
     var cameraDeviceID: String?
+    var cameraPreviewDirectory: String?
 
     var i = 0
     while i < args.count {
@@ -116,6 +118,12 @@ func parseRecordCliArgs(_ args: [String]) -> Result<RecordCliOptions, RecordCliP
                 return .failure(RecordCliParseError(message: "--camera-device requires one ID from list-cameras --json"))
             }
             cameraDeviceID = v
+        case "--camera-preview-dir":
+            guard cameraPreviewDirectory == nil, let v = nextVal(), !v.hasPrefix("--"),
+                  !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .failure(RecordCliParseError(message: "--camera-preview-dir requires one private temporary directory path"))
+            }
+            cameraPreviewDirectory = v
         default:
             return .failure(RecordCliParseError(message: "Unknown record option: \(flag)"))
         }
@@ -127,6 +135,9 @@ func parseRecordCliArgs(_ args: [String]) -> Result<RecordCliOptions, RecordCliP
     }
     guard let outPath, !outPath.isEmpty else {
         return .failure(RecordCliParseError(message: "record requires --out and either --window-id or --display-id"))
+    }
+    if cameraPreviewDirectory != nil && cameraDeviceID == nil {
+        return .failure(RecordCliParseError(message: "--camera-preview-dir requires --camera-device"))
     }
 
     if let widStr = windowIdStr {
@@ -146,7 +157,8 @@ func parseRecordCliArgs(_ args: [String]) -> Result<RecordCliOptions, RecordCliP
             hideCursor: hideCursor,
             durationSec: durationSec,
             audio: audio,
-            cameraDeviceID: cameraDeviceID
+            cameraDeviceID: cameraDeviceID,
+            cameraPreviewDirectory: cameraPreviewDirectory
         ))
     }
 
@@ -177,7 +189,8 @@ func parseRecordCliArgs(_ args: [String]) -> Result<RecordCliOptions, RecordCliP
             hideCursor: hideCursor,
             durationSec: durationSec,
             audio: audio,
-            cameraDeviceID: cameraDeviceID
+            cameraDeviceID: cameraDeviceID,
+            cameraPreviewDirectory: cameraPreviewDirectory
         ))
     }
 
@@ -1450,9 +1463,15 @@ struct AgentCaptureMain {
 
             let outURL = URL(fileURLWithPath: parsedOptions.outPath, isDirectory: true)
             var activeEngine: ScreenCaptureEngine?
+            var cameraPreviewPublisher: CameraPreviewPublisher?
             var stopRequestId: String?
 
             do {
+                if let path = parsedOptions.cameraPreviewDirectory {
+                    cameraPreviewPublisher = try CameraPreviewPublisher(directoryPath: path) {
+                        JSONOut.emitLine($0)
+                    }
+                }
                 let engine: ScreenCaptureEngine
                 let boundWid: UInt32
                 let boundPid: Int32
@@ -1498,7 +1517,11 @@ struct AgentCaptureMain {
                     exit(1)
                 }
 
-                let readyMsg = try await engine.start(audio: parsedOptions.audio, cameraDeviceID: parsedOptions.cameraDeviceID)
+                let readyMsg = try await engine.start(
+                    audio: parsedOptions.audio,
+                    cameraDeviceID: parsedOptions.cameraDeviceID,
+                    cameraPreviewPublisher: cameraPreviewPublisher
+                )
                 JSONOut.emitLine(readyMsg)
                 engine.startAudioMonitoring()
 
@@ -1511,6 +1534,7 @@ struct AgentCaptureMain {
                         manifestPath: stopped.manifestPath,
                         manifest: stopped.manifest
                     ))
+                    cameraPreviewPublisher?.stop()
                     exit(0)
                 }
 
@@ -1567,8 +1591,10 @@ struct AgentCaptureMain {
                     manifestPath: stopped.manifestPath,
                     manifest: stopped.manifest
                 ))
+                cameraPreviewPublisher?.stop()
                 exit(0)
             } catch {
+                cameraPreviewPublisher?.stop()
                 let msg = finalizeRecordStopFailure(error, stopRequestId: stopRequestId, engine: activeEngine)
                 JSONOut.logStderr("Recording failed: \(msg)")
                 exit(1)

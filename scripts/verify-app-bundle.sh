@@ -268,4 +268,21 @@ for (const [time, expectBlue] of [["0.08",false],["0.50",true],["0.92",false]]) 
 }
 console.log("  synthetic camera overlay OK (before start, visible, after EOF)");
 NODE
+cat > "$fixture/camera-layout.json" <<'JSON'
+{"schemaVersion":1,"size":0.25,"cornerRadius":0,"position":"bottomRight","shape":"circle"}
+JSON
+(cd / && FFMPEG_BIN="$BIN/ffmpeg" "$BIN/node" "$RELOCATED_APP/Contents/Resources/pipeline/export-session.js" \
+  --session-dir "$fixture" --width 320 --height 180 --fps 24 --encode true --output-name circle.mp4)
+"$BIN/node" - "$BIN/ffmpeg" "$fixture/circle.mp4" <<'NODE'
+const {execFileSync} = require("node:child_process");
+const [ffmpeg, movie] = process.argv.slice(2);
+const pixels = execFileSync(ffmpeg, ["-v","error","-ss","0.50","-i",movie,"-frames:v","1","-pix_fmt","rgb24","-f","rawvideo","-"]);
+const blue = (x,y) => { const i=(y*320+x)*3; return pixels[i+2]-pixels[i]>120; };
+const diameterX = Array.from({length:320}, (_,x) => blue(x,134)).filter(Boolean).length;
+const diameterY = Array.from({length:180}, (_,y) => blue(274,y)).filter(Boolean).length;
+if (pixels.length!==320*180*3 || Math.abs(diameterX-80)>3 || Math.abs(diameterY-80)>3 ||
+    [[239,99],[309,99],[239,169],[309,169]].some(([x,y])=>blue(x,y)))
+  throw Error("Expected an 80px circular camera overlay; measured "+diameterX+"x"+diameterY);
+console.log("  synthetic circular camera overlay OK ("+diameterX+"x"+diameterY+", all four corners transparent)");
+NODE
 echo "[verify-app] PORTABLE: $APP_PATH"

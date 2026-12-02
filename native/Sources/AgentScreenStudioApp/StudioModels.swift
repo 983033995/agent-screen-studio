@@ -491,6 +491,7 @@ struct StudioSessionSummary: Identifiable, Equatable, Sendable {
     }
 
     var hasRecordedPrivacyOrUnreadableEvents = true
+    var missingRequestedCameraTrack = false
     var blocksUnverifiedPlayback: Bool {
         let path = sessionDir.appendingPathComponent(StudioPrivacyTrack.filename).path
         return hasRecordedPrivacyOrUnreadableEvents || FileManager.default.fileExists(atPath: path)
@@ -947,6 +948,12 @@ enum StudioSessionLoader {
             protected = true
         }
 
+        // The recorder saves a layout only when a camera is requested. This
+        // also lets older sessions surface an otherwise silent missing track.
+        let requestedCamera = manifest.cameraTrack != nil
+            || fileManager.fileExists(atPath: baseDir.appendingPathComponent("camera-layout.json").path)
+        let hasCamera = manifest.cameraTrack?.mediaPath == "media/camera.mov"
+            && fileManager.fileExists(atPath: baseDir.appendingPathComponent("media/camera.mov").path)
         return StudioSessionSummary(
             sessionId: manifest.sessionId,
             sessionDir: baseDir,
@@ -957,7 +964,8 @@ enum StudioSessionLoader {
             timelineProject: timelineProject,
             eventCount: eventCount,
             zoomSegmentCount: plan?.zoomSegments.count ?? 0,
-            hasRecordedPrivacyOrUnreadableEvents: protected
+            hasRecordedPrivacyOrUnreadableEvents: protected,
+            missingRequestedCameraTrack: requestedCamera && !hasCamera
         )
     }
 }

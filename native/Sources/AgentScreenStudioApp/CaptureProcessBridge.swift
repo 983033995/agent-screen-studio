@@ -471,6 +471,7 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
     typealias FailureHandler = @MainActor @Sendable (_ message: String) -> Void
     typealias AudioWarningHandler = @MainActor @Sendable (_ source: StudioAudioSource, _ interrupted: Bool) -> Void
     typealias CameraWarningHandler = @MainActor @Sendable (_ message: String, _ interrupted: Bool) -> Void
+    typealias CameraPreviewWarningHandler = @MainActor @Sendable (_ message: String) -> Void
     typealias AutoFocusHandler = @MainActor @Sendable (_ focus: ObservedClickFocus) -> Void
 
     private final class EventMonitorTokenBox: @unchecked Sendable {
@@ -500,6 +501,7 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
     private let onFailure: FailureHandler
     private let onAudioWarning: AudioWarningHandler
     private let onCameraWarning: CameraWarningHandler
+    private let onCameraPreviewWarning: CameraPreviewWarningHandler
 
     deinit {
         stateLock.lock()
@@ -532,7 +534,8 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
         fps: Int,
         hideCursor: Bool,
         audio: StudioCaptureAudioOptions = .init(),
-        cameraDeviceID: String? = nil
+        cameraDeviceID: String? = nil,
+        cameraPreviewDirectory: URL? = nil
     ) -> [String] {
         var args = ["record"]
         switch target {
@@ -561,6 +564,9 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
         args += audio.arguments
         if let cameraDeviceID, !cameraDeviceID.isEmpty {
             args += ["--camera-device", cameraDeviceID]
+        }
+        if cameraDeviceID != nil, let cameraPreviewDirectory {
+            args += [StudioCameraPreviewCLIContract.previewDirectoryArgument, cameraPreviewDirectory.path]
         }
         return args
     }
@@ -595,11 +601,13 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
         hideCursor: Bool,
         audio: StudioCaptureAudioOptions = .init(),
         cameraDeviceID: String? = nil,
+        cameraPreviewDirectory: URL? = nil,
         onReady: @escaping ReadyHandler,
         onStopped: @escaping StoppedHandler,
         onFailure: @escaping FailureHandler,
         onAudioWarning: @escaping AudioWarningHandler = { _, _ in },
-        onCameraWarning: @escaping CameraWarningHandler = { _, _ in }
+        onCameraWarning: @escaping CameraWarningHandler = { _, _ in },
+        onCameraPreviewWarning: @escaping CameraPreviewWarningHandler = { _ in }
     ) throws {
         self.captureTarget = target
         self.onReady = onReady
@@ -607,6 +615,7 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
         self.onFailure = onFailure
         self.onAudioWarning = onAudioWarning
         self.onCameraWarning = onCameraWarning
+        self.onCameraPreviewWarning = onCameraPreviewWarning
 
         let proc = Process()
         proc.executableURL = agentCaptureURL
@@ -616,7 +625,8 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
             fps: fps,
             hideCursor: hideCursor,
             audio: audio,
-            cameraDeviceID: cameraDeviceID
+            cameraDeviceID: cameraDeviceID,
+            cameraPreviewDirectory: cameraPreviewDirectory
         )
 
         let stdinPipe = Pipe()
@@ -1065,6 +1075,9 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
             guard let message = envelope.message,
                   let interrupted = envelope.interrupted else { return }
             DispatchQueue.main.async { self.onCameraWarning(message, interrupted) }
+        case "camera_preview_warning":
+            guard let message = envelope.message else { return }
+            DispatchQueue.main.async { self.onCameraPreviewWarning(message) }
         case "fatal":
             stateLock.lock()
             finished = true

@@ -7,6 +7,7 @@ import { RendererError } from "./errors.js";
 import type { FFmpegRecipe } from "./index.js";
 
 export type CameraOverlayPosition = "topLeft" | "topRight" | "bottomLeft" | "bottomRight";
+export type CameraOverlayShape = "roundedRect" | "circle";
 
 export interface CameraOverlayLayoutV1 {
   schemaVersion: 1;
@@ -15,6 +16,8 @@ export interface CameraOverlayLayoutV1 {
   /** Corner radius as a fraction of the shorter camera dimension. */
   cornerRadius: number;
   position: CameraOverlayPosition;
+  /** Omitted by older session sidecars; those continue to render as rounded rectangles. */
+  shape?: CameraOverlayShape;
 }
 
 export interface CameraOverlayTrack {
@@ -27,6 +30,7 @@ export interface CameraOverlayFilters {
 }
 
 const POSITIONS = new Set<CameraOverlayPosition>(["topLeft", "topRight", "bottomLeft", "bottomRight"]);
+const SHAPES = new Set<CameraOverlayShape>(["roundedRect", "circle"]);
 const execFile = promisify(execFileCallback);
 
 function finite(value: unknown, field: string, min: number, max: number): number {
@@ -73,11 +77,21 @@ export function compileCameraOverlayFilters(args: {
   if (!POSITIONS.has(layout.position)) {
     throw new RendererError("INVALID_RENDER_INPUT", "layout.position is invalid", "layout.position");
   }
-  const width = Math.floor(finite(args.canvasWidth, "canvasWidth", 2, 16384) * size / 2) * 2;
-  finite(args.canvasHeight, "canvasHeight", 2, 16384);
+  const shape = layout.shape ?? "roundedRect";
+  if (!SHAPES.has(shape)) {
+    throw new RendererError("INVALID_RENDER_INPUT", "layout.shape must be roundedRect or circle", "layout.shape");
+  }
+  const canvasWidth = finite(args.canvasWidth, "canvasWidth", 2, 16384);
+  const canvasHeight = finite(args.canvasHeight, "canvasHeight", 2, 16384);
+  const margin = Math.round(Math.min(canvasWidth, canvasHeight) * 0.025);
+  // A wide display or a shallow region can be shorter than the requested diameter.
+  const maxWidth = shape === "circle" ? canvasHeight - 2 * margin : canvasWidth;
+  const width = Math.max(2, Math.floor(Math.min(canvasWidth * size, maxWidth) / 2) * 2);
   const aspectRatio = finite(args.cameraAspectRatio, "cameraAspectRatio", 0.1, 10);
   const cameraDuration = finite(args.cameraDurationMs, "cameraDurationMs", 1, Number.MAX_SAFE_INTEGER);
   const height = Math.max(2, Math.round(width / aspectRatio / 2) * 2);
+  const overlayHeight = shape === "circle" ? width : height;
+  const alphaRadius = shape === "circle" ? 0.5 : cornerRadius;
   const fps = finite(args.fps, "fps", 1, 240);
   if (!Number.isInteger(args.cameraInputIndex) || args.cameraInputIndex < 1 || args.cameraInputIndex > 31) {
     throw new RendererError("INVALID_RENDER_INPUT", "cameraInputIndex must be an integer >= 1", "cameraInputIndex");
@@ -104,10 +118,9 @@ export function compileCameraOverlayFilters(args: {
   const maskInputs = segments.map(({ index }) => `[camera-mask-${index}]`);
   const filters: string[] = [
     `[${args.cameraInputIndex}:v]split=${segments.length}${inputs.join("")}`,
-    `color=c=white:s=${width}x${height}:r=1:d=1,format=gray${cornerRadius > 0 ? `,geq=lum='${roundedAlpha(cornerRadius)}'` : ""},loop=loop=-1:size=1:start=0,fps=${Number(fps.toFixed(6))},setpts=PTS-STARTPTS[camera-mask]`,
+    `color=c=white:s=${width}x${overlayHeight}:r=1:d=1,format=gray${alphaRadius > 0 ? `,geq=lum='${roundedAlpha(alphaRadius)}'` : ""},loop=loop=-1:size=1:start=0,fps=${Number(fps.toFixed(6))},setpts=PTS-STARTPTS[camera-mask]`,
     `[camera-mask]split=${segments.length}${maskInputs.join("")}`,
   ];
-  const margin = Math.round(Math.min(args.canvasWidth, args.canvasHeight) * 0.025);
   const x = layout.position.endsWith("Left")
     ? String(margin)
     : `W-w-${margin}`;
@@ -123,7 +136,9 @@ export function compileCameraOverlayFilters(args: {
     filters.push(
       `${camera}trim=start=${seconds(segment.localStartMs)}:end=${seconds(segment.localEndMs)},` +
       `setpts=(PTS-STARTPTS)/${Number(segment.speed.toFixed(8))}+${seconds(segment.startMs)}/TB,` +
-      `fps=${Number(fps.toFixed(6))},scale=${width}:${height},setsar=1,format=rgb24[camera-rgb-${segment.index}];` +
+      `fps=${Number(fps.toFixed(6))},${shape === "circle"
+        ? `scale=${width}:${width}:force_original_aspect_ratio=increase,crop=${width}:${width}`
+        : `scale=${width}:${height}`},setsar=1,format=rgb24[camera-rgb-${segment.index}];` +
       `[camera-rgb-${segment.index}][camera-mask-${segment.index}]alphamerge,` +
       `trim=start=${seconds(segment.startMs)}:end=${seconds(segment.endMs)}${processed}`,
     );

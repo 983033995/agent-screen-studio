@@ -174,6 +174,11 @@ export interface RecordCameraWarningMessage {
   interrupted: boolean;
 }
 
+export interface RecordCameraPreviewWarningMessage {
+  type: "camera_preview_warning";
+  message: string;
+}
+
 export interface RecordResultMessage<T = unknown> {
   type: "result";
   requestId: string | null;
@@ -194,6 +199,7 @@ export type RecordStdoutMessage =
   | RecordFatalMessage
   | RecordAudioWarningMessage
   | RecordCameraWarningMessage
+  | RecordCameraPreviewWarningMessage
   | RecordResultMessage
   | RecordStoppedMessage;
 
