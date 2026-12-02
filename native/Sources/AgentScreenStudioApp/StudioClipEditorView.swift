@@ -166,8 +166,8 @@ struct StudioClipEditorView: View {
             .accessibilityLabel("剪辑预览模式")
 
             Button {
-                store.exportEditedMP4(render: renderMovie, onSaveDraft: onSave, onRendered: { url in
-                    popoverState.movieProof = try StudioMovieProof(renderedMovie: url)
+                store.exportEditedMP4(render: renderMovie, onSaveDraft: onSave, onRendered: { proof in
+                    popoverState.movieProof = proof
                 })
             } label: {
                 if store.isExportingMP4 {

@@ -4,10 +4,14 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Pin the exact encoded take under review, even if the session is exported again.
-final class StudioMovieProof: Identifiable {
+final class StudioMovieProof: Identifiable, Sendable {
     let id = UUID()
     let url: URL
     private let directory: URL
+
+    static func snapshot(of url: URL) async throws -> StudioMovieProof {
+        try await Task.detached(priority: .userInitiated) { try StudioMovieProof(renderedMovie: url) }.value
+    }
 
     init(renderedMovie: URL) throws {
         let fm = FileManager.default
@@ -50,11 +54,19 @@ struct StudioMovieProofView: View {
             HStack {
                 Spacer()
                 Button("保存这版的副本…") { saveCopy() }.disabled(!playback.playable || playback.saving)
-                Button("返回剪辑") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("返回剪辑") { dismiss() }.keyboardShortcut(.cancelAction).disabled(playback.saving)
             }
         }
         .padding(18)
+        .interactiveDismissDisabled(playback.saving)
+        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime)) { notification in
+            guard let item = notification.object as? AVPlayerItem, item === playback.player.currentItem else { return }
+            playback.playable = false
+            playback.message = item.error?.localizedDescription ?? "成片播放中断，请返回剪辑检查。"
+        }
         .task(id: proof.id) {
+            playback.playable = false
+            playback.message = nil
             let asset = AVURLAsset(url: proof.url)
             do {
                 guard try await asset.load(.isPlayable), !(try await asset.loadTracks(withMediaType: .video)).isEmpty else {
@@ -73,7 +85,8 @@ struct StudioMovieProofView: View {
     private func saveCopy() {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.mpeg4Movie]
-        panel.nameFieldStringValue = proof.url.lastPathComponent
+        panel.nameFieldStringValue = "\(sessionDir.lastPathComponent)-edited.mp4"
+        panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let destination = panel.url else { return }
         playback.saving = true
         Task {

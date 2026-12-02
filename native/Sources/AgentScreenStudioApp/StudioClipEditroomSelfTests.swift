@@ -491,7 +491,7 @@ enum StudioClipEditroomSelfTests {
         defer { try? fm.removeItem(at: dir) }
 
         let rawMOV = mediaDir.appendingPathComponent("screen.mov")
-        try await generateSyntheticMov(url: rawMOV, includeAudio: true)
+        try await generateSyntheticMov(url: rawMOV, includeAudio: true, privacyMarker: true)
 
         let manifest = StudioSessionManifest(
             schemaVersion: 1,
@@ -560,12 +560,17 @@ enum StudioClipEditroomSelfTests {
         try assertCondition(store.player.currentItem?.audioMix != nil, "Preview player item must carry audioMix")
 
         try JSONEncoder().encode(manifest).write(to: dir.appendingPathComponent("manifest.json"))
-        let event = #"{"seq":1,"actionId":"demo","phase":"mark","hostTimeNs":1000000000,"ptsUs":650000,"geometryEpoch":1,"space":"window_norm","bbox":{"x":0.1,"y":0.3,"w":0.2,"h":0.12},"cursor":{"x":0.2,"y":0.36},"click":true}"#
-        try Data(event.utf8).write(to: dir.appendingPathComponent("events.jsonl"))
+        let mask = #"{"seq":1,"actionId":"privacy","phase":"mask","hostTimeNs":350000000,"ptsUs":0,"geometryEpoch":1,"space":"window_norm","bbox":{"x":0.07,"y":0.23,"w":0.20,"h":0.24}}"#
+        let event = #"{"seq":2,"actionId":"demo","phase":"mark","hostTimeNs":1000000000,"ptsUs":650000,"geometryEpoch":1,"space":"window_norm","bbox":{"x":0.1,"y":0.3,"w":0.2,"h":0.12},"cursor":{"x":0.2,"y":0.36},"click":true}"#
+        try Data((mask + "\n" + event + "\n").utf8).write(to: dir.appendingPathComponent("events.jsonl"))
+        let original = AVAssetImageGenerator(asset: AVURLAsset(url: rawMOV))
+        let firstRaw = try await original.image(at: .zero).image
+        try assertCondition(try containsPrivacyMarker(firstRaw), "Synthetic source is missing its bright magenta privacy marker")
         let paths = RuntimePathResolver.resolve()
         guard let node = paths.nodeURL, let script = paths.exportScriptURL else {
             throw CaptureBridgeError.processFailed("Node.js and the built export pipeline are required for the combined export fixture")
         }
+        var reviewed: StudioMovieProof?
         store.exportEditedMP4(render: { draft in
             var options = StudioExportOptions()
             options.resolution = .hd720p
@@ -578,7 +583,7 @@ enum StudioClipEditroomSelfTests {
             try assertCondition(res.zoomSegmentCount == 1 && res.editedDurationMs == Int64(draft.keptDurationMs),
                                 "Full production render must preserve camera and edited duration")
             return URL(fileURLWithPath: res.encodedVideoPath!)
-        })
+        }, onRendered: { reviewed = $0 })
         for _ in 0..<400 where store.isExportingMP4 {
             try await Task.sleep(for: .milliseconds(30))
         }
@@ -587,6 +592,20 @@ enum StudioClipEditroomSelfTests {
         let exportedURL = dir.appendingPathComponent("screen-edited.mp4")
         try assertCondition(fm.fileExists(atPath: exportedURL.path), "screen-edited.mp4 was not exported")
         try assertCondition(!store.hasUnsavedChanges, "Export should save pending draft cleanly")
+        guard let reviewed else { throw CaptureBridgeError.processFailed("Successful proof callback was not delivered") }
+        let proofBytes = try Data(contentsOf: reviewed.url), exportBytes = try Data(contentsOf: exportedURL)
+        try assertCondition(proofBytes == exportBytes, "Proof player must receive the exact production export")
+        let encoded = AVURLAsset(url: reviewed.url)
+        let frames = AVAssetImageGenerator(asset: encoded)
+        frames.maximumSize = CGSize(width: 160, height: 90)
+        frames.requestedTimeToleranceBefore = .zero
+        frames.requestedTimeToleranceAfter = .zero
+        let frameCount = Int((try await encoded.load(.duration).seconds * 30).rounded(.down))
+        try assertCondition(frameCount > 30, "Production proof is unexpectedly short")
+        for index in 0..<frameCount {
+            let image = try await frames.image(at: CMTime(value: Int64(index), timescale: 30)).image
+            try assertCondition(try !containsPrivacyMarker(image), "Privacy marker visible in production proof frame \(index)")
+        }
 
         let persisted = try StudioClipDraft.load(from: dir, durationMs: 3000)
         try assertCondition(persisted == store.draft, "Persisted edit-draft.json must match active store draft")
@@ -618,7 +637,18 @@ enum StudioClipEditroomSelfTests {
         return (raw[offset], raw[offset + 1], raw[offset + 2])
     }
 
-    private static func generateSyntheticMov(url: URL, includeAudio: Bool) async throws {
+    private static func containsPrivacyMarker(_ image: CGImage) throws -> Bool {
+        let w = 160, h = 90
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        guard let ctx = CGContext(data: &bytes, width: w, height: h, bitsPerComponent: 8,
+            bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+        else { throw CaptureBridgeError.processFailed("Could not sample fixture pixels") }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return stride(from: 0, to: bytes.count, by: 4).contains { bytes[$0] > 190 && bytes[$0+1] < 70 && bytes[$0+2] > 190 }
+    }
+
+    private static func generateSyntheticMov(url: URL, includeAudio: Bool, privacyMarker: Bool = false) async throws {
         let width = 320
         let height = 180
         let fps = 30
@@ -782,6 +812,9 @@ enum StudioClipEditroomSelfTests {
                                 row[px + 1] = g
                                 row[px + 2] = r
                                 row[px + 3] = 255
+                                if privacyMarker && (32..<80).contains(x) && (45..<80).contains(y) {
+                                    row[px] = 255; row[px + 1] = 0; row[px + 2] = 255
+                                }
                             }
                         }
                     }

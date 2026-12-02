@@ -804,7 +804,7 @@ final class StudioClipEditorStore: ObservableObject {
         }
     }
 
-    func exportEditedMP4(to customURL: URL? = nil, render: @escaping (StudioClipDraft) async throws -> URL, onSaveDraft: (() -> Void)? = nil, onRendered: ((URL) throws -> Void)? = nil) {
+    func exportEditedMP4(to customURL: URL? = nil, render: @escaping (StudioClipDraft) async throws -> URL, onSaveDraft: (() -> Void)? = nil, onRendered: ((StudioMovieProof) -> Void)? = nil) {
         guard canEditDraft, !isExportingMP4, let session else { return }
         exportTask?.cancel()
         pause()
@@ -816,6 +816,7 @@ final class StudioClipEditorStore: ObservableObject {
 
         isExportingMP4 = true
         exportProgress = 0
+        lastExportedURL = nil
         actionProblem = nil
         statusNote = "正在导出剪辑成片 MP4…"
 
@@ -835,20 +836,28 @@ final class StudioClipEditorStore: ObservableObject {
                     try await StudioMovieExport.copyMovie(movieURL, to: customURL, sessionDir: sessionDir)
                     finalURL = customURL
                 }
+                let proof: StudioMovieProof?
+                if onRendered != nil {
+                    do { proof = try await StudioMovieProof.snapshot(of: finalURL) }
+                    catch { throw CaptureBridgeError.processFailed("MP4 已导出，但创建审片副本失败：\(error.localizedDescription)") }
+                } else { proof = nil }
+                try Task.checkCancellation()
                 guard let self, self.sessionEpoch == activeEpoch else { return }
                 self.isExportingMP4 = false
                 self.exportProgress = 1
                 self.lastExportedURL = finalURL
                 self.statusNote = "成片已导出：\(finalURL.lastPathComponent)"
-                try onRendered?(finalURL)
+                if let proof { onRendered?(proof) }
             } catch is CancellationError {
                 guard let self, self.sessionEpoch == activeEpoch else { return }
                 self.isExportingMP4 = false
                 self.exportProgress = 0
+                self.statusNote = nil
             } catch {
                 guard let self, self.sessionEpoch == activeEpoch else { return }
                 self.isExportingMP4 = false
                 self.exportProgress = 0
+                self.statusNote = nil
                 self.actionProblem = error.localizedDescription
             }
         }
