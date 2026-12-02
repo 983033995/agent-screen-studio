@@ -246,6 +246,14 @@ export interface MaskRegion {
   label?: string;
 }
 
+/** Optional privacy-track.json; rows use the uncut source clock and top-left origin. */
+export interface PrivacyTrackV1 {
+  schemaVersion: 1;
+  sessionId: string;
+  capturedMaskSeqs: number[];
+  masks: Pick<MaskRegion, "id" | "startMs" | "endMs" | "bbox">[];
+}
+
 export interface CameraPlan {
   schemaVersion: 1;
   sessionId: string;

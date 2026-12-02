@@ -30,6 +30,7 @@ enum StudioClipEditroomSelfTests {
 
     static func runAllAsyncCases() -> [(String, () async throws -> Void)] {
         [
+            ("editroom_privacy_track_preview_save_and_rejection", testPrivacyProtection),
             ("editroom_store_undo_redo_and_coalescing", testStoreUndoRedoAndCoalescing),
             ("editroom_real_mov_composition_audio_sync_and_mp4_export", testRealCompositionAndExport),
             ("editroom_named_audio_lanes_and_mutes", testNamedAudioLanes),
@@ -243,6 +244,37 @@ enum StudioClipEditroomSelfTests {
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: dir) }
 
+        let session = storeFixtureSession(in: dir)
+
+        let store = StudioClipEditorStore()
+        store.loadSession(session)
+        try await Task.sleep(for: .milliseconds(80))
+
+        store.seekExact(toSourceMs: 1500)
+        store.splitAtPlayhead()
+        try assertCondition(store.draft.clips.count == 2, "Store split failed")
+
+        store.duplicateSelectedClip()
+        try assertCondition(store.draft.clips.count == 3, "Store duplicate failed")
+
+        // Coalesced color adjustments within 700ms should produce only 1 undo step
+        var grade = StudioClipColorGrade.identity
+        grade.brightness = 0.1
+        store.setClipColorGrade(grade, forClipAt: 1, coalesce: true)
+        grade.brightness = 0.25
+        store.setClipColorGrade(grade, forClipAt: 1, coalesce: true)
+
+        let undoCountBefore = store.undoStack.count
+        store.undo()
+        try assertCondition(store.undoStack.count == undoCountBefore - 1, "Coalesced drag must undo in 1 step")
+        try assertCondition(store.draft.clips[1].colorGrade.isIdentity, "Undo should revert coalesced color drag")
+
+        store.redo()
+        try assertCondition(abs(store.draft.clips[1].colorGrade.brightness - 0.25) < 0.001, "Redo should restore coalesced color drag")
+        store.teardown()
+    }
+
+    private static func storeFixtureSession(in dir: URL) -> StudioSessionSummary {
         let manifest = StudioSessionManifest(
             schemaVersion: 1,
             sessionId: "sess_store_test",
@@ -271,7 +303,7 @@ enum StudioClipEditroomSelfTests {
             display: nil,
             excludedBundleIds: nil
         )
-        let session = StudioSessionSummary(
+        return StudioSessionSummary(
             sessionId: "sess_store_test",
             sessionDir: dir,
             manifest: manifest,
@@ -282,33 +314,53 @@ enum StudioClipEditroomSelfTests {
             eventCount: 0,
             zoomSegmentCount: 0
         )
+    }
 
+    @MainActor
+    private static func testPrivacyProtection() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("privacy-store-\(UUID())")
+        let session = storeFixtureSession(in: dir)
+        try FileManager.default.createDirectory(at: session.rawVideoURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Encode synthetic pixels in software; this preview test needs no capture or hardware encoder.
+        guard let ffmpeg = RuntimePathResolver.resolve().ffmpegURL else { throw CaptureBridgeError.processFailed("ffmpeg required for fixture") }
+        let generator = Process()
+        generator.executableURL = ffmpeg
+        generator.arguments = ["-v", "error", "-f", "lavfi", "-i", "color=red:s=320x180:r=30:d=4",
+                               "-c:v", "libx264", "-pix_fmt", "yuv420p", session.rawVideoURL.path]
+        try generator.run()
+        generator.waitUntilExit()
+        try assertCondition(generator.terminationStatus == 0, "Synthetic privacy fixture failed")
+        let eventURL = dir.appendingPathComponent(session.manifest.eventsPath)
+        let marker = #"{"seq":3,"phase":"mask","geometryEpoch":1,"space":"window_norm","bbox":{"x":0.1,"y":0.2,"w":0.3,"h":0.4}}"#
+        try Data(marker.utf8).write(to: eventURL)
         let store = StudioClipEditorStore()
+        defer { store.teardown() }
         store.loadSession(session)
+        for _ in 0..<150 where store.isLoadingDraft || store.isLoadingMedia { try await Task.sleep(for: .milliseconds(20)) }
+        guard let original = store.privacyTrack else { throw CaptureBridgeError.processFailed("Missing captured track") }
+        try assertCondition(store.loadedMedia != nil && original.masks.count == 1 && !store.permitsRawFrames, "Valid media with a recorded mask must stay protected")
+        var empty = original
+        empty.masks = []
+        try store.savePrivacy(empty, replacing: original)
+        store.setPreviewStitched(true) // may already have queued a raw player item
+        var corrected = original
+        corrected.masks[0].startMs = 400
+        corrected.masks[0].endMs = 900
+        corrected.masks[0].bbox = .init(x: 0.6, y: 0.1, w: 0.2, h: 0.2)
+        try store.savePrivacy(corrected, replacing: empty)
+        store.setPreviewStitched(false)
+        store.retryStitchedPreview()
         try await Task.sleep(for: .milliseconds(80))
-
-        store.seekExact(toSourceMs: 1500)
-        store.splitAtPlayhead()
-        try assertCondition(store.draft.clips.count == 2, "Store split failed")
-
-        store.duplicateSelectedClip()
-        try assertCondition(store.draft.clips.count == 3, "Store duplicate failed")
-
-        // Coalesced color adjustments within 700ms should produce only 1 undo step
-        var grade = StudioClipColorGrade.identity
-        grade.brightness = 0.1
-        store.setClipColorGrade(grade, forClipAt: 1, coalesce: true)
-        grade.brightness = 0.25
-        store.setClipColorGrade(grade, forClipAt: 1, coalesce: true)
-
-        let undoCountBefore = store.undoStack.count
-        store.undo()
-        try assertCondition(store.undoStack.count == undoCountBefore - 1, "Coalesced drag must undo in 1 step")
-        try assertCondition(store.draft.clips[1].colorGrade.isIdentity, "Undo should revert coalesced color drag")
-
-        store.redo()
-        try assertCondition(abs(store.draft.clips[1].colorGrade.brightness - 0.25) < 0.001, "Redo should restore coalesced color drag")
-        store.teardown()
+        try assertCondition(store.privacyTrack == corrected && !store.permitsRawFrames && store.player.currentItem == nil && store.mediaError != nil,
+                            "Restored masks must close both previews and invalidate queued raw frames")
+        try Data("{broken".utf8).write(to: dir.appendingPathComponent(StudioPrivacyTrack.filename))
+        store.reloadPrivacy()
+        var rendered = false
+        store.exportEditedMP4(render: { _ in rendered = true; return session.rawVideoURL })
+        try assertCondition(!rendered && !store.isExportingMP4 && store.privacyReadError != nil && store.actionProblem != nil && !store.permitsRawFrames,
+                            "Unreadable track must refuse export and preview")
     }
 
     private static func testNamedAudioLanes() async throws {
@@ -572,6 +624,7 @@ enum StudioClipEditroomSelfTests {
             zoomSegmentCount: 0
         )
 
+        try Data().write(to: dir.appendingPathComponent("events.jsonl"))
         let store = StudioClipEditorStore()
         defer { store.teardown() }
         store.loadSession(session)
@@ -599,12 +652,25 @@ enum StudioClipEditroomSelfTests {
         try assertCondition(store.player.currentItem?.audioMix != nil, "Preview player item must carry audioMix")
 
         try JSONEncoder().encode(manifest).write(to: dir.appendingPathComponent("manifest.json"))
-        let mask = #"{"seq":1,"actionId":"privacy","phase":"mask","hostTimeNs":350000000,"ptsUs":0,"geometryEpoch":1,"space":"window_norm","bbox":{"x":0.07,"y":0.23,"w":0.20,"h":0.24}}"#
-        let event = #"{"seq":2,"actionId":"demo","phase":"mark","hostTimeNs":1000000000,"ptsUs":650000,"geometryEpoch":1,"space":"window_norm","bbox":{"x":0.1,"y":0.3,"w":0.2,"h":0.12},"cursor":{"x":0.2,"y":0.36},"click":true}"#
-        try Data((mask + "\n" + event + "\n").utf8).write(to: dir.appendingPathComponent("events.jsonl"))
-        let original = AVAssetImageGenerator(asset: AVURLAsset(url: rawMOV))
-        let firstRaw = try await original.image(at: .zero).image
+        let event = #"{"seq":1,"actionId":"demo","phase":"mark","hostTimeNs":1000000000,"ptsUs":650000,"geometryEpoch":1,"space":"window_norm","bbox":{"x":0.1,"y":0.3,"w":0.2,"h":0.12},"cursor":{"x":0.2,"y":0.36},"click":true}"#
+        try Data((event + "\n").utf8).write(to: dir.appendingPathComponent("events.jsonl"))
+        let rawFrames = AVAssetImageGenerator(asset: AVURLAsset(url: rawMOV))
+        let firstRaw = try await rawFrames.image(at: .zero).image
         try assertCondition(try containsPrivacyMarker(firstRaw), "Synthetic source is missing its bright magenta privacy marker")
+        // Capture a pending stitched rebuild, then add a mask. Neither switching back to
+        // source nor retrying the stitched item may reinstall unprotected frames.
+        store.setPreviewStitched(false)
+        store.setPreviewStitched(true)
+        guard let original = store.privacyTrack else { throw CaptureBridgeError.processFailed("Missing privacy track") }
+        var protected = original
+        protected.masks = [StudioPrivacyMask(id: "marker", startMs: 0, endMs: 3000,
+                                              bbox: StudioRectBox(x: 0.07, y: 0.23, w: 0.20, h: 0.24))]
+        try store.savePrivacy(protected, replacing: original)
+        store.setPreviewStitched(false)
+        store.retryStitchedPreview()
+        await Task.yield()
+        try assertCondition(!store.permitsRawFrames && store.player.currentItem == nil && store.mediaError != nil,
+                            "Protected source, filmstrip and stitched preview must stay closed after edits and retry")
         let paths = RuntimePathResolver.resolve()
         guard let node = paths.nodeURL, let script = paths.exportScriptURL else {
             throw CaptureBridgeError.processFailed("Node.js and the built export pipeline are required for the combined export fixture")
@@ -648,6 +714,18 @@ enum StudioClipEditroomSelfTests {
 
         let persisted = try StudioClipDraft.load(from: dir, durationMs: 3000)
         try assertCondition(persisted == store.draft, "Persisted edit-draft.json must match active store draft")
+        let frames = AVAssetImageGenerator(asset: AVURLAsset(url: exportedURL))
+        frames.requestedTimeToleranceAfter = .zero
+        frames.requestedTimeToleranceBefore = .zero
+        let transition = persisted.timelinePlacements()[1].outputStartMs
+        for ms in [max(0, transition - 34), transition, transition + 100, transition + 266] {
+            let frame = CMTime(value: Int64((Double(ms) * 0.03).rounded()), timescale: 30)
+            let pixel = sampleCenterRGB(try await frames.image(at: frame).image)
+            try assertCondition(max(pixel.r, pixel.g, pixel.b) < 65, "An unmasked primary color reached the transition at \(ms) ms")
+        }
+        try store.savePrivacy(original, replacing: protected)
+        try assertCondition(store.permitsRawFrames, "Explicit deletion must restore preview eligibility")
+
     }
 
     // MARK: - Synthetic MOV Generator & Pixel Reader

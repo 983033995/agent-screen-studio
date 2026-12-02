@@ -813,12 +813,13 @@ export function buildFFmpegRecipe(input: RenderInput): FFmpegRecipe {
   const expectedFrameCount = edit?.outputFrames ??
     (durationMs === 0 ? 0 : Math.max(1, Math.round((durationMs / 1000) * targetFps)));
 
-  const sourceTiming = ["setpts=PTS-STARTPTS", `fps=${fmtNum(targetFps)}`];
+  // Protect original samples before fps duplicates them, and cover any held frame
+  // presented inside a timed mask after conversion (including gaps in VFR input).
+  const maskFilter = (mask: MaskRegion) => buildDrawboxFilter(mask, manifest.sourceWidth, manifest.sourceHeight);
+  const sourceTiming = ["setpts=PTS-STARTPTS",
+    ...plan.masks.map(maskFilter), `fps=${fmtNum(targetFps)}`,
+    ...plan.masks.filter(mask => mask.startMs > 0 || mask.endMs < durationMs).map(maskFilter)];
   const filters: string[] = clickEffects ? [] : sourceTiming;
-
-  for (const mask of plan.masks) {
-    filters.push(buildDrawboxFilter(mask, manifest.sourceWidth, manifest.sourceHeight));
-  }
 
   const rawZ = compileScalarChannelExpr(intervals, (s) => s.scale);
   const zExpr = rawZ === "1" ? "1" : `max(1,${rawZ})`;

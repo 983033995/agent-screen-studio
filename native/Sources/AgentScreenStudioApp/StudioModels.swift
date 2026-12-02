@@ -462,7 +462,26 @@ struct StudioSessionSummary: Identifiable, Equatable, Sendable {
         manifest.captureMode == "display"
     }
 
+    var hasRecordedPrivacyOrUnreadableEvents = true
+    var blocksUnverifiedPlayback: Bool {
+        let path = sessionDir.appendingPathComponent(StudioPrivacyTrack.filename).path
+        return hasRecordedPrivacyOrUnreadableEvents || FileManager.default.fileExists(atPath: path)
+            || (try? FileManager.default.destinationOfSymbolicLink(atPath: path)) != nil
+    }
+
+    // A playback fallback is never a finished movie. Old exports have no privacy-track provenance.
+    var editedCopyURL: URL? {
+        guard !blocksUnverifiedPlayback, let editedVideoURL,
+              FileManager.default.fileExists(atPath: editedVideoURL.path),
+              editedVideoURL.resolvingSymlinksInPath().standardizedFileURL != rawVideoURL.resolvingSymlinksInPath().standardizedFileURL,
+              (try? editedVideoURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])).map({
+                  $0.isRegularFile == true && $0.isSymbolicLink == false
+              }) == true else { return nil }
+        return editedVideoURL
+    }
+
     var preferredPlaybackURL: URL? {
+        guard !blocksUnverifiedPlayback else { return nil }
         if let edited = editedVideoURL, FileManager.default.fileExists(atPath: edited.path) {
             return edited
         }
@@ -886,13 +905,18 @@ enum StudioSessionLoader {
 
         let eventsURL = baseDir.appendingPathComponent(manifest.eventsPath).standardizedFileURL
         let eventCount: Int
-        if eventsURL.path.hasPrefix(baseDir.path),
+        let protected: Bool
+        if eventsURL.resolvingSymlinksInPath().path.hasPrefix(baseDir.resolvingSymlinksInPath().path + "/"),
            let eventsText = try? String(contentsOf: eventsURL, encoding: .utf8) {
-            eventCount = eventsText
-                .split(separator: "\n", omittingEmptySubsequences: true)
-                .count
+            let lines = eventsText.split(whereSeparator: \.isNewline)
+            eventCount = lines.count
+            protected = lines.contains { line in
+                guard let event = try? JSONDecoder().decode(StudioPrivacyTrack.Event.self, from: Data(line.utf8)) else { return true }
+                return event.phase == "mask"
+            }
         } else {
             eventCount = 0
+            protected = true
         }
 
         return StudioSessionSummary(
@@ -904,7 +928,8 @@ enum StudioSessionLoader {
             cameraPlan: plan,
             timelineProject: timelineProject,
             eventCount: eventCount,
-            zoomSegmentCount: plan?.zoomSegments.count ?? 0
+            zoomSegmentCount: plan?.zoomSegments.count ?? 0,
+            hasRecordedPrivacyOrUnreadableEvents: protected
         )
     }
 }

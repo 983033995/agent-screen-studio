@@ -173,7 +173,7 @@ enum AppSelfTest {
         try manifestJSON.data(using: .utf8)!.write(to: sessionDir.appendingPathComponent("manifest.json"))
         try Data("stub-mov".utf8).write(to: mediaDir.appendingPathComponent("screen.mov"))
         try Data("stub-mp4".utf8).write(to: sessionDir.appendingPathComponent("screen-edited.mp4"))
-        try Data("{\"seq\":1}\n{\"seq\":2}\n".utf8).write(to: sessionDir.appendingPathComponent("events.jsonl"))
+        try Data("{\"seq\":1,\"phase\":\"mark\",\"geometryEpoch\":1,\"space\":\"window_norm\"}\n{\"seq\":2,\"phase\":\"mark\",\"geometryEpoch\":1,\"space\":\"window_norm\"}\n".utf8).write(to: sessionDir.appendingPathComponent("events.jsonl"))
 
         let planJSON = """
         {

@@ -482,6 +482,10 @@ final class StudioViewModel: ObservableObject {
     private func loadPlayer(for session: StudioSessionSummary) {
         reviewItemLoad?.cancel()
         reviewAudioTrackIDs = [:]
+        guard !session.blocksUnverifiedPlayback else {
+            player.replaceCurrentItem(with: nil)
+            return
+        }
         let targetURL: URL?
         if previewModeEdited, let edited = session.editedVideoURL, FileManager.default.fileExists(atPath: edited.path) {
             targetURL = edited
@@ -798,25 +802,21 @@ final class StudioViewModel: ObservableObject {
         return URL(fileURLWithPath: path)
     }
 
-    func saveEditedVideoAs() {
-        guard let session = selectedSession,
-              let sourceURL = session.preferredPlaybackURL else {
+    func saveEditedVideoAs(_ session: StudioSessionSummary) {
+        guard session.editedCopyURL != nil else {
+            lastErrorMessage = "没有可直接另存的成片，请从剪辑器重新导出。"
             return
         }
         let panel = NSSavePanel()
-        panel.title = "导出视频副本"
-        panel.nameFieldStringValue = "\(session.sessionId)-\(sourceURL.lastPathComponent)"
+        panel.title = "导出成片副本"
+        panel.nameFieldStringValue = "\(session.sessionId)-screen-edited.mp4"
         panel.canCreateDirectories = true
-        if panel.runModal() == .OK, let dest = panel.url {
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        Task {
             do {
-                if FileManager.default.fileExists(atPath: dest.path) {
-                    try FileManager.default.removeItem(at: dest)
-                }
-                try FileManager.default.copyItem(at: sourceURL, to: dest)
-                statusBannerMessage = "已保存到 \(dest.path)"
-            } catch {
-                lastErrorMessage = "保存副本失败: \(error.localizedDescription)"
-            }
+                try await StudioMovieExport.copyExistingEdit(in: session.sessionDir, to: destination)
+                statusBannerMessage = "已保存到 \(destination.path)"
+            } catch { lastErrorMessage = "保存副本失败：\(error.localizedDescription)" }
         }
     }
 
