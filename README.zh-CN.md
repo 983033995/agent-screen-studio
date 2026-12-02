@@ -29,14 +29,11 @@
 
 > **由本应用通过 MCP 自己录制剪辑完成：** 本支宣传片中的软件演示镜头、运镜推拉、时间轴分割与导出画面，均由 Agent 调用 Agent Screen Studio 内置的 Stdio MCP 服务自动操控软件自身录制并剪辑输出。
 
-<div align="center">
-  <a href="https://github.com/983033995/agent-screen-studio/releases/download/v0.1.0/agent-screen-studio-launch-promo.mp4">
-    <img src="docs/assets/promo-poster.jpg" alt="点击观看 Agent Screen Studio 1080p 产品宣传片" width="880" />
-  </a>
-  <p>
-    <sub>点击海报观看或下载 1080p 高清宣传片：<a href="https://github.com/983033995/agent-screen-studio/releases/tag/v0.1.0">GitHub Releases (v0.1.0)</a> · <code>1920&times;1080 &middot; 30fps &middot; 01:03</code></sub>
-  </p>
-</div>
+https://github.com/user-attachments/assets/59bcc8e3-a9ba-4f98-a2f5-edf611926e33
+
+<p align="center">
+  <sub>点击上方播放器直接预览 &middot; 高清原片下载见 <a href="https://github.com/983033995/agent-screen-studio/releases/tag/v0.1.0">GitHub Releases (v0.1.0)</a> &middot; <a href="README.md#launch-film">English Version</a></sub>
+</p>
 
 ---
 

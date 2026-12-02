@@ -29,14 +29,11 @@
 
 > **Self-recorded via MCP:** Every product clip in this launch film was captured, directed, focused, and timeline-edited autonomously by an agent driving Agent Screen Studio's own built-in Stdio MCP server.
 
-<div align="center">
-  <a href="https://github.com/983033995/agent-screen-studio/releases/download/v0.1.0/agent-screen-studio-launch-promo.mp4">
-    <img src="docs/assets/promo-poster.jpg" alt="Watch Agent Screen Studio 1080p Launch Film" width="880" />
-  </a>
-  <p>
-    <sub>Click the poster to watch or download the 1080p MP4 from <a href="https://github.com/983033995/agent-screen-studio/releases/tag/v0.1.0">GitHub Releases (v0.1.0)</a> · <code>1920&times;1080 &middot; 30fps &middot; 01:03</code></sub>
-  </p>
-</div>
+https://github.com/user-attachments/assets/90df8d25-4b8a-4351-94e2-b999ec249277
+
+<p align="center">
+  <sub>Inline HD demo &middot; Also available on <a href="https://github.com/983033995/agent-screen-studio/releases/tag/v0.1.0">GitHub Releases (v0.1.0)</a> &middot; <a href="README.zh-CN.md#%E4%BA%A7%E5%93%81%E5%AE%A3%E4%BC%A0%E7%89%87">中文配音版</a></sub>
+</p>
 
 ---
 
