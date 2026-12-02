@@ -1,5 +1,9 @@
 // swift-tools-version: 6.0
 import PackageDescription
+import Foundation
+
+let captureInfoPlist = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    .appendingPathComponent("Config/CaptureInfo.plist").path
 
 let package = Package(
     name: "AgentCapture",
@@ -18,6 +22,8 @@ let package = Package(
                 .swiftLanguageMode(.v6)
             ],
             linkerSettings: [
+                .unsafeFlags(["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
+                              "-Xlinker", "__info_plist", "-Xlinker", captureInfoPlist]),
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("CoreGraphics"),

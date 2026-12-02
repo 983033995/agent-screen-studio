@@ -21,6 +21,8 @@ struct StudioClipEditorView: View {
     var onUnsavedChangesChanged: ((Bool) -> Void)? = nil
     var onActiveZoomSegmentChanged: ((StudioZoomSegment?) -> Void)? = nil
     var onRevealInFinder: (() -> Void)? = nil
+    var mutedAudioSources: Set<StudioAudioSource>
+    var audioControls: (() -> StudioReviewAudioControls)?
 
     @StateObject private var store = StudioClipEditorStore()
     @StateObject private var popoverState = ClipEditorPopoverState()
@@ -35,7 +37,9 @@ struct StudioClipEditorView: View {
         onCancelClose: (() -> Void)? = nil,
         onUnsavedChangesChanged: ((Bool) -> Void)? = nil,
         onActiveZoomSegmentChanged: ((StudioZoomSegment?) -> Void)? = nil,
-        onRevealInFinder: (() -> Void)? = nil
+        onRevealInFinder: (() -> Void)? = nil,
+        mutedAudioSources: Set<StudioAudioSource> = [],
+        audioControls: (() -> StudioReviewAudioControls)? = nil
     ) {
         self.session = session
         self.closeRequest = closeRequest
@@ -46,6 +50,8 @@ struct StudioClipEditorView: View {
         self.onUnsavedChangesChanged = onUnsavedChangesChanged
         self.onActiveZoomSegmentChanged = onActiveZoomSegmentChanged
         self.onRevealInFinder = onRevealInFinder
+        self.mutedAudioSources = mutedAudioSources
+        self.audioControls = audioControls
     }
 
     private var sessionTaskKey: String {
@@ -98,7 +104,7 @@ struct StudioClipEditorView: View {
             }
         }
         .task(id: sessionTaskKey) {
-            store.loadSession(session)
+            store.loadSession(session, mutedAudioSources: mutedAudioSources)
             onUnsavedChangesChanged?(false)
             onActiveZoomSegmentChanged?(zoomSegments.first)
         }
@@ -111,6 +117,9 @@ struct StudioClipEditorView: View {
         }
         .onChange(of: closeRequest) { _, _ in
             requestClose()
+        }
+        .onChange(of: mutedAudioSources) { _, muted in
+            store.setMutedAudioSources(muted)
         }
         .onChange(of: store.hasUnsavedChanges) { _, dirty in
             onUnsavedChangesChanged?(dirty)
@@ -164,6 +173,9 @@ struct StudioClipEditorView: View {
             .frame(width: 176)
             .disabled(store.loadedMedia == nil || store.isExportingMP4)
             .accessibilityLabel("剪辑预览模式")
+
+            audioControls?()
+                .disabled(store.isExportingMP4)
 
             Button {
                 store.exportEditedMP4(render: renderMovie, onSaveDraft: onSave, onRendered: { proof in

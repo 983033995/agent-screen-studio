@@ -3,20 +3,23 @@ import type { TimelineProjectV1 } from "@agent-screen-studio/protocol";
 export interface AudioTimelineFilters {
   filters: string[];
   outputSamples: number;
+  output: string;
 }
 
-/** Map the first source audio track through the exact frame-quantized video edit. */
+/** Map one source audio track through the exact frame-quantized video edit. */
 export function compileAudioTimelineFilters(
   timeline: TimelineProjectV1,
   fps: number,
+  trackIndex = 0,
   sampleRate = 48_000,
 ): AudioTimelineFilters | undefined {
   if (timeline.clips.length === 0) return undefined;
 
-  const audioInputs = timeline.clips.map((_, index) => `[audio-base-${index}]`);
+  const audioInputs = timeline.clips.map((_, index) => `[audio-${trackIndex}-base-${index}]`);
+  const output = trackIndex === 0 ? "[aout]" : `[aout-${trackIndex}]`;
   const sourceSamples = Math.round(timeline.sourceDurationMs * sampleRate / 1000);
   const filters = [
-    `[0:a:0]aresample=async=1:first_pts=0,apad=whole_len=${sourceSamples},atrim=end_sample=${sourceSamples},asplit=${audioInputs.length}${audioInputs.join("")}`,
+    `[0:a:${trackIndex}]aresample=async=1:first_pts=0:osr=${sampleRate},apad=whole_len=${sourceSamples},atrim=end_sample=${sourceSamples},asplit=${audioInputs.length}${audioInputs.join("")}`,
   ];
   const outputs: string[] = [];
   let exactOutputFrames = 0;
@@ -31,7 +34,7 @@ export function compileAudioTimelineFilters(
     const clipFrames = Math.round(exactOutputFrames) - outputFrames;
     outputFrames += clipFrames;
     const outputSamples = Math.round(clipFrames * sampleRate / fps);
-    const segment = `[audio-${index}]`;
+    const segment = `[audio-${trackIndex}-segment-${index}]`;
     outputs.push(segment);
 
     const tempo: string[] = [];
@@ -53,12 +56,13 @@ export function compileAudioTimelineFilters(
   }
 
   if (outputs.length === 1) {
-    filters.push(`${outputs[0]}anull[aout]`);
+    filters.push(`${outputs[0]}anull${output}`);
   } else {
-    filters.push(`${outputs.join("")}concat=n=${outputs.length}:v=0:a=1[aout]`);
+    filters.push(`${outputs.join("")}concat=n=${outputs.length}:v=0:a=1${output}`);
   }
   return {
     filters,
+    output,
     outputSamples: Math.round(outputFrames * sampleRate / fps),
   };
 }

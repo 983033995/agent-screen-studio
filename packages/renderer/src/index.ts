@@ -38,6 +38,8 @@ export interface RenderInput {
   timeline?: TimelineProjectV1;
   /** Map the first source audio track through edits. The caller must probe the input first. */
   includeAudio?: boolean;
+  /** Select probed input audio ordinals explicitly, including an empty selection. */
+  audioTrackIndices?: readonly number[];
 }
 
 export interface FFmpegRecipe {
@@ -794,9 +796,11 @@ export function buildFFmpegRecipe(input: RenderInput): FFmpegRecipe {
   const fps = Number(fmtNum(targetFps));
   const timeline = buildTimelineProject(input);
   const edit = compileTimelineFilters(timeline, fps);
-  const audioEdit = input.includeAudio
-    ? compileAudioTimelineFilters(timeline, fps)
-    : undefined;
+  const audioEdits = (input.audioTrackIndices ?? (input.includeAudio ? [0] : []))
+    .flatMap((index) => {
+      const edit = compileAudioTimelineFilters(timeline, fps, index);
+      return edit ? [{ ...edit, index }] : [];
+    });
   const clickStyle = resolveClickEffectStyle(config);
   const clickEffects = clickStyle ?
     buildClickEffects(plan, timeline, manifest.sourceWidth, manifest.sourceHeight, fps, clickStyle) : undefined;
@@ -805,7 +809,7 @@ export function buildFFmpegRecipe(input: RenderInput): FFmpegRecipe {
     videoRectPx.w === config.width && videoRectPx.h === config.height;
   const packaged = config.cornerRadiusPx > 0 || (gradient !== undefined && !fullBleed);
   const blur = config.motionBlurStrength > 0 ? buildMotionBlur(ctx, timeline, fps) : undefined;
-  const complex = edit !== undefined || packaged || Boolean(blur?.enable) || clickEffects !== undefined || audioEdit !== undefined;
+  const complex = edit !== undefined || packaged || Boolean(blur?.enable) || clickEffects !== undefined || audioEdits.length > 0;
   const expectedFrameCount = edit?.outputFrames ??
     (durationMs === 0 ? 0 : Math.max(1, Math.round((durationMs / 1000) * targetFps)));
 
@@ -845,7 +849,7 @@ export function buildFFmpegRecipe(input: RenderInput): FFmpegRecipe {
       );
     }
     graph.push(...(edit?.filters ?? []));
-    graph.push(...(audioEdit?.filters ?? []));
+    graph.push(...audioEdits.flatMap(({ filters: audioFilters }) => audioFilters));
     const foreground = edit ? "[edited]" : "[source]";
     if (packaged) graph.push(...buildPackagingFilters(foreground, config, videoRectPx, fps, gradient));
     else graph.push(`${foreground}${pad},format=yuv420p[out]`);
@@ -862,9 +866,13 @@ export function buildFFmpegRecipe(input: RenderInput): FFmpegRecipe {
     "-i",
     inputPath,
     ...(complex
-      ? ["-filter_complex", filterGraph, "-map", "[out]", ...(audioEdit ? ["-map", "[aout]"] : [])]
+      ? ["-filter_complex", filterGraph, "-map", "[out]", ...audioEdits.flatMap(({ output }) => ["-map", output])]
       : ["-vf", filterGraph]),
-    ...(audioEdit ? ["-c:a", "aac", "-b:a", "192k", "-ar", "48000"] : ["-an"]),
+    ...(audioEdits.length ? ["-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+      ...audioEdits.flatMap(({ index }, ordinal) => {
+        const source = manifest.audioTracks?.find((track) => track.index === index)?.source;
+        return source ? [`-metadata:s:a:${ordinal}`, `handler_name=${source}`] : [];
+      })] : ["-an"]),
     "-c:v",
     "libx264",
     "-preset",

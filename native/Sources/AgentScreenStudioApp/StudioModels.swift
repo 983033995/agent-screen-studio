@@ -99,6 +99,7 @@ struct StudioSessionManifest: Codable, Equatable, Sendable {
     let captureMode: String?
     let display: StudioDisplayInfo?
     let excludedBundleIds: [String]?
+    var audioTracks: [StudioAudioTrack]? = nil
 }
 
 struct StudioFocusEvent: Codable, Equatable, Sendable {
@@ -440,6 +441,7 @@ struct StudioRecordLineEnvelope: Codable, Sendable {
     let manifestPath: String?
     let ok: Bool?
     let error: StudioRecordErrorPayload?
+    let source: StudioAudioSource?
 }
 
 struct StudioSessionSummary: Identifiable, Equatable, Sendable {
@@ -617,6 +619,7 @@ struct StudioExportOptions: Equatable, Sendable {
     var clickEffectStyle: StudioClickEffectStyle = .ring
     var sourceRanges: [StudioSourceRange]? = nil
     var fastEncode: Bool = false
+    var mutedAudioSources: Set<StudioAudioSource> = []
 }
 
 enum ClickFocusMapper {

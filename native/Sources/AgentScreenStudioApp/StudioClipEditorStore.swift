@@ -45,6 +45,7 @@ final class StudioClipEditorStore: ObservableObject {
     private var loadedSessionKey: String?
     private var sessionEpoch: UInt64 = 0
     private var previewEpoch: UInt64 = 0
+    private var mutedAudioSources: Set<StudioAudioSource> = []
 
     private var lastCoalesceKey: String?
     private var lastCoalesceTimeNs: UInt64 = 0
@@ -162,13 +163,15 @@ final class StudioClipEditorStore: ObservableObject {
         return draft.nextBoundaryMs(after: Int(positionSourceMs.rounded())) != nil
     }
 
-    func loadSession(_ newSession: StudioSessionSummary, force: Bool = false) {
+    func loadSession(_ newSession: StudioSessionSummary, force: Bool = false,
+                     mutedAudioSources: Set<StudioAudioSource> = []) {
         let key = "\(newSession.sessionId)|\(newSession.rawVideoURL.path)|\(newSession.manifest.durationMs)"
         if !force, loadedSessionKey == key {
             return
         }
         loadedSessionKey = key
         session = newSession
+        self.mutedAudioSources = mutedAudioSources
 
         cancelAllTasks()
         sessionEpoch &+= 1
@@ -284,6 +287,12 @@ final class StudioClipEditorStore: ObservableObject {
         if loadedMedia != nil {
             rebuildActivePlayerItem(preservePosition: true)
         }
+    }
+
+    func setMutedAudioSources(_ muted: Set<StudioAudioSource>) {
+        guard mutedAudioSources != muted else { return }
+        mutedAudioSources = muted
+        rebuildActivePlayerItem(preservePosition: true)
     }
 
     func retryStitchedPreview() {
@@ -927,6 +936,8 @@ final class StudioClipEditorStore: ObservableObject {
         let stitched = previewStitched
         let snapshotDraft = draft
         let targetFps = effectiveFps
+        let audioTracks = session?.manifest.audioTracks
+        let muted = mutedAudioSources
         pause()
         mediaError = nil
         isPreparingStitchedPreview = stitched
@@ -943,7 +954,9 @@ final class StudioClipEditorStore: ObservableObject {
                     let composed = try await StudioClipMediaLoader.buildEditedComposition(
                         url: media.url,
                         draft: snapshotDraft,
-                        fps: targetFps
+                        fps: targetFps,
+                        audioTracks: audioTracks,
+                        mutedAudioSources: muted
                     )
                     try Task.checkCancellation()
                     let item = AVPlayerItem(asset: composed.composition)
@@ -962,6 +975,10 @@ final class StudioClipEditorStore: ObservableObject {
                         asset: asset,
                         automaticallyLoadedAssetKeys: ["playable", "duration", "tracks"]
                     )
+                    if let audioTracks {
+                        let ids = try await StudioPlaybackAudio.trackIDs(asset: asset, descriptors: audioTracks)
+                        if !ids.isEmpty { preparedItem.audioMix = StudioPlaybackAudio.mix(ids, muted: muted) }
+                    }
                 }
 
                 guard !Task.isCancelled,

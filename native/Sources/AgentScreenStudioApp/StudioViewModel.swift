@@ -44,6 +44,10 @@ final class StudioViewModel: ObservableObject {
     // Recording & Render Presets
     @Published var captureFPS: Int = 60
     @Published var captureSystemCursor: Bool = true
+    @Published var recordSystemAudio = false
+    @Published var recordMicrophoneID: String?
+    @Published private(set) var interruptedAudio: Set<StudioAudioSource> = []
+    let microphoneMeter = StudioMicrophoneMeter()
     @Published var autoFocusOnClick: Bool = true
     @Published var showClickEffects: Bool = true
     @Published var clickEffectStyle: StudioClickEffectStyle = .press
@@ -70,6 +74,9 @@ final class StudioViewModel: ObservableObject {
     @Published var isExportingSession: Bool = false
 
     let player = AVPlayer()
+    @Published private(set) var reviewMutedAudio: [URL: Set<StudioAudioSource>] = [:]
+    private var reviewAudioTrackIDs: [StudioAudioSource: CMPersistentTrackID] = [:]
+    private var reviewItemLoad: Task<Void, Never>?
 
     private final class NotificationObserverBox: @unchecked Sendable {
         let tokens: [NSObjectProtocol]
@@ -454,6 +461,7 @@ final class StudioViewModel: ObservableObject {
             loadPlayer(for: first)
         } else {
             selectedSessionId = nil
+            reviewItemLoad?.cancel()
             player.replaceCurrentItem(with: nil)
         }
     }
@@ -472,6 +480,8 @@ final class StudioViewModel: ObservableObject {
     }
 
     private func loadPlayer(for session: StudioSessionSummary) {
+        reviewItemLoad?.cancel()
+        reviewAudioTrackIDs = [:]
         let targetURL: URL?
         if previewModeEdited, let edited = session.editedVideoURL, FileManager.default.fileExists(atPath: edited.path) {
             targetURL = edited
@@ -485,8 +495,35 @@ final class StudioViewModel: ObservableObject {
             player.replaceCurrentItem(with: nil)
             return
         }
-        let item = AVPlayerItem(url: targetURL)
-        player.replaceCurrentItem(with: item)
+        guard targetURL == session.rawVideoURL, let tracks = session.manifest.audioTracks, !tracks.isEmpty else {
+            player.replaceCurrentItem(with: AVPlayerItem(url: targetURL))
+            return
+        }
+        player.replaceCurrentItem(with: nil)
+        reviewItemLoad = Task { [weak self] in
+            do {
+                let asset = AVURLAsset(url: targetURL)
+                let trackIDs = try await StudioPlaybackAudio.trackIDs(asset: asset, descriptors: tracks)
+                guard !Task.isCancelled, let self else { return }
+                let item = AVPlayerItem(asset: asset)
+                reviewAudioTrackIDs = trackIDs
+                item.audioMix = StudioPlaybackAudio.mix(trackIDs, muted: reviewMutedAudio[session.sessionDir] ?? [])
+                player.replaceCurrentItem(with: item)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.lastErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func setReviewAudioMuted(_ muted: Bool, source: StudioAudioSource, session: StudioSessionSummary) {
+        guard selectedSession?.sessionDir == session.sessionDir else { return }
+        var sources = reviewMutedAudio[session.sessionDir] ?? []
+        if muted { sources.insert(source) } else { sources.remove(source) }
+        reviewMutedAudio[session.sessionDir] = sources
+        if !reviewAudioTrackIDs.isEmpty {
+            player.currentItem?.audioMix = StudioPlaybackAudio.mix(reviewAudioTrackIDs, muted: sources)
+        }
     }
 
     func installRecordingShortcuts() {
@@ -526,9 +563,14 @@ final class StudioViewModel: ObservableObject {
         excludeSelf: Bool,
         extraExcludeBundleIds: [String],
         maxPixelWidth: Int,
-        regionDisplay: StudioDisplayInfo? = nil, region: CGRect? = nil
+        regionDisplay: StudioDisplayInfo? = nil, region: CGRect? = nil,
+        requestedAudio: StudioCaptureAudioOptions? = nil
     ) {
         guard !recordingState.isBusy, !regionPicker.isPresented else { return }
+        guard !microphoneMeter.isRunning else {
+            lastErrorMessage = "请先结束麦克风电平测试，再开始录制。"
+            return
+        }
         lastErrorMessage = nil
         statusBannerMessage = nil
 
@@ -606,6 +648,7 @@ final class StudioViewModel: ObservableObject {
         let outDir = sessionsRoot.appendingPathComponent("sess_\(stamp)", isDirectory: true)
 
         recordingState = .starting
+        interruptedAudio = []
         elapsedSeconds = 0
         focusMarkCount = 0
         manualMarkSeq = 0
@@ -621,6 +664,7 @@ final class StudioViewModel: ObservableObject {
                 outDir: outDir,
                 fps: captureFPS,
                 hideCursor: !captureSystemCursor,
+                audio: requestedAudio ?? StudioCaptureAudioOptions(system: recordSystemAudio, microphoneID: recordMicrophoneID),
                 onReady: { [weak self] sessionId, _, _ in
                     self?.handleSessionReady(sessionId: sessionId, windowTitle: targetTitle)
                 },
@@ -629,6 +673,11 @@ final class StudioViewModel: ObservableObject {
                 },
                 onFailure: { [weak self] message in
                     self?.handleSessionFailed(message: message)
+                },
+                onAudioWarning: { [weak self] source, interrupted in
+                    guard let self, activeSessionDir == outDir,
+                          recordingState.isRecording else { return }
+                    if interrupted { interruptedAudio.insert(source) } else { interruptedAudio.remove(source) }
                 }
             )
             activeController = controller
@@ -988,6 +1037,7 @@ final class StudioViewModel: ObservableObject {
     }
 
     private func cleanupActiveSession() {
+        interruptedAudio = []
         if let controller = activeController {
             stopTimerAndMonitors(controller: controller)
         }
@@ -1076,9 +1126,10 @@ final class StudioViewModel: ObservableObject {
             return .failure(CaptureBridgeError.binaryNotFound(msg))
         }
 
-        let exportOptions: StudioExportOptions
+        var exportOptions: StudioExportOptions
         do {
             exportOptions = try optionsOverride ?? currentExportOptions()
+            exportOptions.mutedAudioSources = reviewMutedAudio[sessionDir.standardizedFileURL] ?? []
         } catch {
             lastErrorMessage = error.localizedDescription
             return .failure(error)
@@ -1429,7 +1480,8 @@ final class StudioViewModel: ObservableObject {
             startRecordingWithOptions(
                 excludeSelf: body.excludeSelf ?? false,
                 extraExcludeBundleIds: body.excludeBundleIds ?? [],
-                maxPixelWidth: body.maxPixelWidth ?? 3840
+                maxPixelWidth: body.maxPixelWidth ?? 3840,
+                requestedAudio: StudioCaptureAudioOptions(system: body.systemAudio ?? false, microphoneID: body.microphoneID)
             )
             if case .idle = recordingState, !pendingReadyContinuations.isEmpty {
                 let pending = pendingReadyContinuations
@@ -1515,6 +1567,8 @@ private struct ControlRecordStartBody: Decodable {
     let maxPixelWidth: Int?
     let fps: Int?
     let captureCursor: Bool?
+    let systemAudio: Bool?
+    let microphoneID: String?
     let autoFocusOnClick: Bool?
     let autoExportOnStop: Bool?
     let maxZoom: Double?

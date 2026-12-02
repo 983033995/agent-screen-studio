@@ -12,6 +12,7 @@ import type {
   FocusPhase,
   PermissionStatus,
   Point2D,
+  RecordingAudioSource,
   RectBox,
   WindowInfo,
 } from "@agent-screen-studio/protocol";
@@ -23,7 +24,7 @@ import {
   type ExtendedSessionManifest,
 } from "@agent-screen-studio/renderer";
 import type { RenderConfig } from "@agent-screen-studio/protocol";
-import { compileExportTimeline, probeFirstAudioTrack, resolveFFprobeBin, TIMELINE_PROJECT_FILE, writeLongFFmpegFilterScript } from "./export-session.js";
+import { compileExportTimeline, ExportSessionError, selectExportAudioTracks, resolveFFprobeBin, TIMELINE_PROJECT_FILE, writeLongFFmpegFilterScript } from "./export-session.js";
 
 export type ActionEffect = "none" | "partial" | "applied" | "unknown";
 
@@ -144,6 +145,7 @@ export interface StopAndPlanInput {
   editOptions?: AutoEditOptions;
   outputs?: {
     renderConfig?: Partial<RenderConfig>;
+    mutedAudioSources?: RecordingAudioSource[];
     ffmpeg?: {
       recipe?: boolean;
       encode?: boolean;
@@ -1205,14 +1207,14 @@ export class SessionManager {
       );
       const relOutputPath = path.relative(session.sessionDir, encodedTargetPath);
       const ffprobeBin = resolveFFprobeBin(this.opts.ffmpegBin, this.opts.ffprobeBin);
-      let includeAudio = false;
-      if (shouldEncode && fs.existsSync(mediaAbsPath)) {
+      let audioTrackIndices: number[] = [];
+      if ((shouldEncode || (writeRecipe && manifest.audioTracks?.length)) && fs.existsSync(mediaAbsPath)) {
         try {
-          includeAudio = await probeFirstAudioTrack(ffprobeBin, mediaAbsPath);
+          audioTrackIndices = await selectExportAudioTracks(ffprobeBin, mediaAbsPath, manifest, input.outputs?.mutedAudioSources);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           throw new McpToolError({
-            code: "FFPROBE_FAILED",
+            code: err instanceof ExportSessionError ? err.code : "FFPROBE_FAILED",
             message,
             retryable: false,
             sessionId: session.sessionId,
@@ -1255,7 +1257,7 @@ export class SessionManager {
       }
       const cameraPlanPath = path.join(session.sessionDir, "camera_plan.json");
       const timelineProjectPath = path.join(session.sessionDir, TIMELINE_PROJECT_FILE);
-      const renderInput = { manifest, plan, timeline, config: renderConfig, inputPath: relInputPath, includeAudio };
+      const renderInput = { manifest, plan, timeline, config: renderConfig, inputPath: relInputPath, audioTrackIndices };
 
       let ffmpegRecipePath: string | null = null;
       let hyperframesScenePath: string | null = null;

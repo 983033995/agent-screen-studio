@@ -13,6 +13,7 @@ import type {
   ClipLook,
   FocusEvent,
   RenderConfig,
+  RecordingAudioSource,
   SessionManifest,
   TimelineProjectV1,
   WallpaperPreset,
@@ -48,6 +49,7 @@ export interface ExportSessionOptions {
   renderConfig?: Partial<RenderConfig>;
   plannerOptions?: PlannerOptions;
   editOptions?: AutoEditOptions;
+  mutedAudioSources?: readonly RecordingAudioSource[];
 }
 
 export interface ExportSessionResult {
@@ -348,9 +350,9 @@ function canUseHardwareEncoder(ffmpeg: string, width: number, height: number, fp
   });
 }
 
-export function probeFirstAudioTrack(ffprobe: string, mediaPath: string): Promise<boolean> {
+function probeAudioTrackCount(ffprobe: string, mediaPath: string): Promise<number> {
   return new Promise((resolve, reject) => {
-    execFile(ffprobe, ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "json", mediaPath],
+    execFile(ffprobe, ["-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_type", "-of", "json", mediaPath],
       { timeout: 15_000, maxBuffer: 64 * 1024 }, (error, stdout, stderr) => {
         if (error) {
           reject(new ExportSessionError("FFPROBE_FAILED", `Failed to inspect source audio with ffprobe (${ffprobe}). Set FFPROBE_BIN to a matching ffprobe executable if needed. ${stderr.trim() || error.message}`));
@@ -358,12 +360,33 @@ export function probeFirstAudioTrack(ffprobe: string, mediaPath: string): Promis
         }
         try {
           const result = JSON.parse(stdout) as { streams?: Array<{ codec_type?: string }> };
-          resolve(result.streams?.some((stream) => stream.codec_type === "audio") ?? false);
+          resolve(result.streams?.filter((stream) => stream.codec_type === "audio").length ?? 0);
         } catch (err) {
           reject(new ExportSessionError("FFPROBE_FAILED", `ffprobe returned invalid stream metadata: ${err instanceof Error ? err.message : String(err)}`));
         }
       });
   });
+}
+
+export async function selectExportAudioTracks(
+  ffprobe: string, mediaPath: string, manifest: SessionManifest,
+  mutedSources: readonly RecordingAudioSource[] = [],
+): Promise<number[]> {
+  const count = await probeAudioTrackCount(ffprobe, mediaPath);
+  if (manifest.audioTracks === undefined) {
+    if (mutedSources.length) {
+      throw new ExportSessionError("AUDIO_TRACKS_UNKNOWN", "This recording has no named audio tracks to mute");
+    }
+    return count ? [0] : [];
+  }
+  const tracks = manifest.audioTracks;
+  if (!Array.isArray(tracks) || tracks.length !== count ||
+      tracks.some((track, index) => !track || track.index !== index ||
+        !["system", "microphone"].includes(track.source)) ||
+      new Set(tracks.map((track) => track.source)).size !== count) {
+    throw new ExportSessionError("INVALID_MANIFEST", "Audio track descriptors do not match the source movie", "audioTracks");
+  }
+  return tracks.filter((track) => !mutedSources.includes(track.source)).map((track) => track.index);
 }
 
 export function resolveFFprobeBin(ffmpegBin: string, explicit?: string): string {
@@ -444,9 +467,9 @@ export async function exportSessionDirectory(
   const shouldEncode = options.encode !== false;
   const ffmpegBin = options.ffmpegBin ?? process.env.FFMPEG_BIN ?? "ffmpeg";
   const ffprobeBin = resolveFFprobeBin(ffmpegBin, options.ffprobeBin);
-  const includeAudio = shouldEncode && fs.existsSync(mediaAbsPath)
-    ? await probeFirstAudioTrack(ffprobeBin, mediaAbsPath)
-    : false;
+  const audioTrackIndices = (shouldEncode || manifest.audioTracks?.length) && fs.existsSync(mediaAbsPath)
+    ? await selectExportAudioTracks(ffprobeBin, mediaAbsPath, manifest, options.mutedAudioSources)
+    : [];
 
   let plan;
   let timeline;
@@ -455,7 +478,7 @@ export async function exportSessionDirectory(
   try {
     plan = planCamera(manifest, events, options.plannerOptions);
     timeline = compileExportTimeline(manifest, plan, events, options.editOptions);
-    const renderInput = { manifest, plan, timeline, config: options.renderConfig, inputPath: relInputPath, includeAudio };
+    const renderInput = { manifest, plan, timeline, config: options.renderConfig, inputPath: relInputPath, audioTrackIndices };
     recipe = buildFFmpegRecipe({ ...renderInput, outputPath: relOutputPath });
     scene = buildHyperFramesScene(renderInput);
   } catch (err) {
@@ -561,6 +584,7 @@ function printUsage(): void {
     `  --click-effect <style>  ${CLICK_EFFECT_STYLES.join(", ")} (default: ring)`,
     "  --keep-range <ms:ms>    Append start:end[:speed:look] in playback order",
     "  --auto-trim-idle        Trim idle edges without changing the source",
+    "  --mute-audio <source>   Omit system or microphone audio (repeatable)",
     "  --idle-speedup <num>    Idle playback speed (1.5..2.5, or 1 to disable)",
     "  --trim-start-ms <num>   Hard start on the source timeline",
     "  --trim-end-ms <num>     Hard end on the source timeline",
@@ -599,6 +623,7 @@ function parseCliArgs(argv: string[]): ExportSessionOptions | "help" {
   const renderConfig: Partial<RenderConfig> = {};
   const plannerOptions: PlannerOptions = {};
   const editOptions: AutoEditOptions = {};
+  const mutedAudioSources: RecordingAudioSource[] = [];
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -700,6 +725,14 @@ function parseCliArgs(argv: string[]): ExportSessionOptions | "help" {
           ...(speed !== undefined ? { speed: Number(speed), look: look as ClipLook } : {}) });
         break;
       }
+      case "--mute-audio": {
+        const source = requireValue();
+        if (source !== "system" && source !== "microphone") {
+          throw new ExportSessionError("INVALID_ARGUMENT", "--mute-audio must be system or microphone", arg);
+        }
+        mutedAudioSources.push(source);
+        break;
+      }
       case "--auto-trim-idle":
         editOptions.autoTrimIdle = true;
         break;
@@ -745,6 +778,7 @@ function parseCliArgs(argv: string[]): ExportSessionOptions | "help" {
     outputFileName,
     ffmpegBin,
     fastEncode,
+    mutedAudioSources,
     renderConfig: Object.keys(renderConfig).length > 0 ? renderConfig : undefined,
     plannerOptions: Object.keys(plannerOptions).length > 0 ? plannerOptions : undefined,
     editOptions: Object.keys(editOptions).length > 0 ? editOptions : undefined,

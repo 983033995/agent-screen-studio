@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import AVFoundation
 import CoreGraphics
 import Foundation
 
@@ -59,7 +60,8 @@ enum WindowInspector {
         // Read-only preflight checks; never prompt interactively in headless CLI
         let screen = CGPreflightScreenCaptureAccess()
         let ax = AXIsProcessTrusted()
-        return PermissionStatus(screenRecording: screen, accessibility: ax)
+        return PermissionStatus(screenRecording: screen, accessibility: ax,
+                                microphone: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
     }
 
     static func computeDisplayScaleFactor(

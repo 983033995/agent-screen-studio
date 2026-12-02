@@ -31,6 +31,7 @@
   - `name?: string | null`（显示器本地化名称）
 - `excludedBundleIds?: string[]`：`display` 模式下请求排除的应用 Bundle ID 列表
 - `durationUs?: number`：实际写入视频轨的微秒时长（`durationMs = ceil(durationUs / 1000)`）
+- `audioTracks?: { source: "system" | "microphone"; index: number }[]`：原片中独立音轨的映射。`index` 从 `0` 连续编号，仅计音频轨；两路都开启时系统声音在前，单路时该路编号为 `0`。每种来源至多一轨。`[]` 表示录制时两路都关闭；缺省表示旧会话，保留既有首轨导出行为。录音沿用采集流的呈现时间，以写入的首帧视频为零点。
 - `anchorHostTimeNsStr?: string`：首帧锚点单调时钟纳秒的十进制字符串
 - `geometryEpochs?: GeometryEpochInfo[]`：录制期间几何版本序列（`display` 模式下固定仅包含 `geometryEpoch = 1`）：
   - `geometryEpoch: number`（从 `1` 开始单调递增）
@@ -64,17 +65,21 @@
 新增子命令与参数：
 
 - `agent-capture list-displays`：只读枚举当前活跃显示器，输出 `DisplayInfo[]` JSON。
+- `agent-capture list-microphones`：只读枚举已连接的输入设备，输出 `{ id: string; name: string }[]`，不打开设备、不请求授权。
+- `agent-capture permissions`：只读返回 `screenRecording`、`accessibility` 和 `microphone` 权限布尔值；麦克风尚未授权时为 `false`。
 - `agent-capture record --window-id <id> --out <dir> ...` 与 `agent-capture record --display-id <id> --out <dir> [--exclude-bundle-id <id>]... [--max-pixel-width 3840] ...`：
   - `--window-id` 与 `--display-id` 互斥，同传或全缺输出 `fatal` (`INVALID_ARGUMENTS`)；
   - 可指定 `--region x,y,w,h`（相对所选显示器左上角的整数逻辑点，必须完整落在单个显示器内）。选区不新增协议字段：`display` 保留物理显示器信息，`window.bounds` 与几何 epoch 记录实际采集范围；事件相对该范围归一化。
   - 默认录制显示器上所有可见窗口，包括 Agent Screen Studio。`--exclude-bundle-id` 可重复指定，仅排除显式匹配的应用；
   - `--max-pixel-width` 默认 `3840`，在 5K/6K 等高分屏上等比约束捕获分辨率以防 H.264 `HighAutoLevel` 超限。
+  - 窗口、显示器和选区录制的两路声音均默认关闭。用 `--system-audio` 和 `--microphone <id>` 独立启用；不会自动改用默认设备。系统声音按 ScreenCaptureKit 目标过滤，选区只限制画面范围，不能按像素区域分离系统声音。
+  - `export-session --mute-audio system|microphone` 可重复使用；MCP `stop_and_plan` 对应 `outputs.mutedAudioSources`。导出仅映射未静音的命名音轨。
 
 `record` 模式禁止在 stdout 输出多行 pretty JSON；每条消息必须为紧凑单行 JSON + `\n` 并立即刷新缓冲区。
 
 ### 4.1 stdout 事件流
 
-1. **就绪行**（仅在首帧像素真正成功 `append` 进 `AVAssetWriterInputPixelBufferAdaptor` 后发出；5 秒超时或写入失败则发 `fatal`）：
+1. **就绪行**（首帧视频和每条显式选择的音轨都至少成功写入一个样本后发出；采集启动后 5 秒内缺少所需样本或写入失败则发 `fatal`）：
    ```json
    {"type":"ready","status":"recording","protocolVersion":1,"sessionId":"<id>","windowId":101,"outDir":"/abs/path","geometryEpoch":1,"scaleFactor":2.0,"captureMode":"window"}
    ```
@@ -90,6 +95,11 @@
    ```json
    {"type":"fatal","error":{"code":"CAPTURE_FAILED","message":"..."}}
    ```
+5. **音轨状态行**（`ready` 之后；某路连续约 2 秒没有成功写入样本时提示一次，恢复写入时发送 `resumed`）：
+   ```json
+   {"type":"audio_warning","source":"microphone","status":"interrupted"}
+   ```
+   `source` 为 `system` 或 `microphone`，`status` 为 `interrupted` 或 `resumed`。
 
 ### 4.2 stdin 指令集
 
@@ -112,7 +122,7 @@
 - `TARGET_OCCLUDED`：目标坐标被其他窗口（含同 PID 兄弟窗口）遮挡或 AX 命中测试落入其他窗口
 - `WINDOW_NOT_FOCUSED`：键盘输入时目标应用未处于前台焦点、绑定窗口非同应用最前窗口或 `kAXFocusedWindowAttribute` 不匹配（`actionEffect: "none"`）
 - `WINDOW_NOT_FOUND`：绑定窗口或目标显示器未找到或不可用
-- `PERMISSION_DENIED`：缺少 Screen Recording 或 Accessibility 权限
+- `PERMISSION_DENIED`：缺少 Screen Recording、Accessibility 或显式请求的声音授权
 - `INPUT_FAILED`：`CGEvent` 构造或投递失败（附带 `actionEffect: "none" | "partial" | "unknown"`，分块输入部分成功时必须为 `"partial"`）
 - `CAPTURE_FAILED`：首帧超时、首帧 PTS/时钟差异常（含 `>= 5s`）、流异常或编码器未正常完成
 - `UNVERIFIED_MASK_AFTER_GEOMETRY_CHANGE`（Planner）：存在静态隐私遮罩（`mask`）且会话发生窗口缩放/跨缩放倍率/未确认的 `geometryEpoch` 变化时，拒绝导出可能失效的脱敏计划

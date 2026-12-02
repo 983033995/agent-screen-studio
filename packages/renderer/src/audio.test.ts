@@ -89,3 +89,66 @@ test("audio remains opt-in for callers that have not probed the input", () => {
   assert.ok(recipe.args.includes("-an"));
   assert.ok(!recipe.args.includes("[aout]"));
 });
+
+test("60-second export keeps two sources aligned and can exclude either source", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "renderer-two-audio-"));
+  try {
+    const input = path.join(dir, "source.mov");
+    const signal = (hz: number) =>
+      `aevalsrc=0.15*sin(2*PI*${hz}*t)*(between(t\\,0.1\\,0.4)+between(t\\,59.65\\,59.95)):s=48000:d=60`;
+    run("ffmpeg", [
+      "-v", "error", "-f", "lavfi", "-i", "color=size=64x64:rate=10:duration=60",
+      "-f", "lavfi", "-i", signal(440), "-f", "lavfi", "-i", signal(880),
+      "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "libx264", "-c:a", "aac", input,
+    ]);
+    let maxTrackSkew = 0;
+    let maxSignalSkew = 0;
+    for (const indices of [[0, 1], [0], [1]]) {
+      const output = path.join(dir, `output-${indices.join("")}.mp4`);
+      const recipe = buildFFmpegRecipe({
+        manifest: { ...manifest, durationMs: 60_000, sourceWidth: 64, sourceHeight: 64, fps: 10 },
+        plan: { ...plan, durationMs: 60_000, fps: 10 },
+        audioTrackIndices: indices, config: { width: 64, height: 64, fps: 10 },
+        inputPath: input, outputPath: output,
+      });
+      run("ffmpeg", recipe.args);
+      const { streams } = JSON.parse(run("ffprobe", [
+        "-v", "error", "-show_entries", "stream=codec_type,start_time,duration", "-of", "json", output,
+      ]).stdout) as { streams: { codec_type: string; start_time: string; duration: string }[] };
+      const video = streams.find((stream) => stream.codec_type === "video")!;
+      const tracks = streams.filter((stream) => stream.codec_type === "audio");
+      assert.equal(tracks.length, indices.length);
+      for (const [ordinal, track] of tracks.entries()) {
+        const videoStart = Number(video.start_time);
+        const trackStart = Number(track.start_time);
+        const trackSkew = Math.max(Math.abs(trackStart - videoStart),
+          Math.abs(trackStart + Number(track.duration) - videoStart - Number(video.duration)));
+        maxTrackSkew = Math.max(maxTrackSkew, trackSkew);
+        assert.ok(trackSkew < 0.025, "start and end track skew must be below 25 ms");
+        for (const [offset, expectedOnset] of [[0, 0.1], [59.5, 0.15]]) {
+          const decoded = spawnSync("ffmpeg", [
+            "-v", "error", "-ss", String(offset), "-i", output, "-map", `0:a:${ordinal}`,
+            "-t", "0.5", "-ac", "1", "-ar", "48000", "-f", "s16le", "-",
+          ]);
+          assert.equal(decoded.status, 0, String(decoded.stderr));
+          const data = decoded.stdout;
+          let onset = 0;
+          while (onset < data.length / 2 && Math.abs(data.readInt16LE(onset * 2)) < 650) onset++;
+          const signalSkew = Math.abs(onset / 48_000 - expectedOnset);
+          maxSignalSkew = Math.max(maxSignalSkew, signalSkew);
+          assert.ok(signalSkew < 0.025, "decoded tone onset must be within 25 ms of its source time");
+          let crossings = 0;
+          const start = Math.round((expectedOnset + 0.04) * 96_000);
+          for (let i = start; i < start + 19_200; i += 2) {
+            if (data.readInt16LE(i - 2) <= 0 && data.readInt16LE(i) > 0) crossings++;
+          }
+          assert.ok(Math.abs(crossings * 5 - (indices[ordinal] === 0 ? 440 : 880)) < 10,
+            "each retained track must contain only its own tone at both ends");
+        }
+      }
+    }
+    t.diagnostic(`maximum A/V track skew ${(maxTrackSkew * 1000).toFixed(3)} ms; decoded tone onset skew ${(maxSignalSkew * 1000).toFixed(3)} ms`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

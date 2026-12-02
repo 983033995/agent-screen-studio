@@ -21,10 +21,12 @@ struct MenuBarControlView: View {
 
             if viewModel.recordingState.isRecording {
                 recordingStateSection
+                StudioAudioInterruptionText(sources: viewModel.interruptedAudio)
             } else if isExportingState {
                 exportingStateSection
             } else {
                 readyToRecordSection
+                StudioRecordingAudioControls(viewModel: viewModel)
             }
 
             if let err = viewModel.lastErrorMessage, !err.isEmpty {
