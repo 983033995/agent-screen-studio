@@ -9,12 +9,29 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { fileURLToPath } from "node:url";
 import { RendererError } from "@agent-screen-studio/renderer";
+import { applyEditorCameraPlanOverride } from "./export-session.js";
 import {
   ExportSessionError,
   createAgentScreenStudioServer,
   exportSessionDirectory,
   toToolErrorResult,
 } from "./index.js";
+
+test("edited camera plan replaces only zoom segments in the fresh export plan", () => {
+  const fresh = {
+    schemaVersion: 1 as const, sessionId: "s", durationMs: 5000, fps: 30,
+    zoomSegments: [{ id: "new-auto", startMs: 0, endMs: 500, reason: "auto", triggerActionIds: [], points: [] }],
+    cursorTrack: [], masks: [],
+  };
+  const edited = [{ id: "manual-left", startMs: 100, endMs: 900, reason: "manual", triggerActionIds: [], points: [] }];
+  const result = applyEditorCameraPlanOverride(fresh, { editorCameraPlanOverride: true, zoomSegments: edited });
+  assert.deepEqual(result.zoomSegments, edited);
+  assert.deepEqual(result.cursorTrack, fresh.cursorTrack);
+  assert.deepEqual(result.masks, fresh.masks);
+  assert.equal((result as typeof result & { editorCameraPlanOverride?: boolean }).editorCameraPlanOverride, true);
+  assert.deepEqual(applyEditorCameraPlanOverride(fresh, { zoomSegments: edited }), fresh);
+  assert.throws(() => applyEditorCameraPlanOverride(fresh, { editorCameraPlanOverride: true }), ExportSessionError);
+});
 
 function createFakeAgentCaptureScript(dir: string): string {
   const scriptPath = path.join(dir, "fake-agent-capture.mjs");

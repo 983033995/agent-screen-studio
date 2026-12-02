@@ -31,6 +31,7 @@ enum AppSelfTest {
             ("mcp_config_uses_moved_bundle_local_tools_and_escaped_paths", testMcpConfig),
             ("icon_generator_writes_valid_png_iconset", testIconGenerator),
             ("live_dual_appearance_and_contrast", StudioDualAppearanceSelfTest.runAllChecks),
+            ("camera_editor_mutation_undo_preview_and_persistence", StudioCameraPlanEditorSelfTests.run),
             ("local_control_server_roundtrips_authenticated_http_json", testLocalControlServer),
         ] + StudioClipEditroomSelfTests.runAllSyncCases()
 

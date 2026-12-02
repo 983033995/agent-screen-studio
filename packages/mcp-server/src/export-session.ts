@@ -37,6 +37,16 @@ export function compileExportTimeline(
   return buildTimelineProject({ manifest, plan, timeline: compileTimeline(manifest, plan, events, editOptions) });
 }
 
+export function applyEditorCameraPlanOverride(plan: CameraPlan, savedPlan: unknown): CameraPlan {
+  if (!savedPlan || typeof savedPlan !== "object") return plan;
+  const saved = savedPlan as { editorCameraPlanOverride?: unknown; zoomSegments?: unknown };
+  if (saved.editorCameraPlanOverride !== true) return plan;
+  if (!Array.isArray(saved.zoomSegments)) {
+    throw new ExportSessionError("INVALID_CAMERA_PLAN", "Edited camera plan has no zoomSegments array", "camera_plan.json.zoomSegments");
+  }
+  return { ...plan, zoomSegments: saved.zoomSegments as CameraPlan["zoomSegments"], editorCameraPlanOverride: true } as CameraPlan;
+}
+
 export interface ExportSessionOptions {
   sessionDir: string;
   encode?: boolean;
@@ -454,6 +464,11 @@ export async function exportSessionDirectory(
   let scene;
   try {
     plan = planCamera(manifest, events, options.plannerOptions);
+    const savedCameraPlanPath = path.join(sessionDir, "camera_plan.json");
+    if (fs.existsSync(savedCameraPlanPath)) {
+      const savedCameraPlan = JSON.parse(fs.readFileSync(savedCameraPlanPath, "utf8")) as unknown;
+      plan = applyEditorCameraPlanOverride(plan, savedCameraPlan);
+    }
     timeline = compileExportTimeline(manifest, plan, events, options.editOptions);
     const renderInput = { manifest, plan, timeline, config: options.renderConfig, inputPath: relInputPath, includeAudio };
     recipe = buildFFmpegRecipe({ ...renderInput, outputPath: relOutputPath });

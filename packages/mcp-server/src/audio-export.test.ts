@@ -75,3 +75,35 @@ test("session export probes and keeps delayed short audio, and cleanly omits aud
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("session export retains editor-owned camera moves across repeated planning", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-camera-override-test-"));
+  try {
+    const sessionDir = makeSession(root, "edited_camera", false);
+    const editedSegments = [{
+      id: "manual-left", startMs: 500, endMs: 1500, reason: "手动运镜", triggerActionIds: [],
+      points: [
+        { tMs: 500, x: 0.2, y: 0.5, scale: 1, easing: "linear" },
+        { tMs: 1500, x: 0.2, y: 0.5, scale: 1.8, easing: "easeInOutCubic" },
+      ],
+    }];
+    fs.writeFileSync(path.join(sessionDir, "camera_plan.json"), JSON.stringify({
+      schemaVersion: 1, sessionId: "edited_camera", durationMs: 4000, fps: 30,
+      zoomSegments: editedSegments, editorCameraPlanOverride: true,
+    }));
+
+    const first = await exportSessionDirectory({ sessionDir, encode: false, renderConfig: { width: 640, height: 360, fps: 30 } });
+    const planAfterFirstExport = JSON.parse(fs.readFileSync(first.cameraPlanPath, "utf8")) as {
+      editorCameraPlanOverride?: boolean; zoomSegments: Array<{ id: string; points: Array<{ x: number }> }>;
+    };
+    assert.equal(planAfterFirstExport.editorCameraPlanOverride, true);
+    assert.equal(planAfterFirstExport.zoomSegments[0].id, "manual-left");
+    assert.equal(planAfterFirstExport.zoomSegments[0].points[0].x, 0.2);
+
+    await exportSessionDirectory({ sessionDir, encode: false, renderConfig: { width: 640, height: 360, fps: 30 } });
+    const planAfterSecondExport = JSON.parse(fs.readFileSync(first.cameraPlanPath, "utf8")) as typeof planAfterFirstExport;
+    assert.equal(planAfterSecondExport.zoomSegments[0].id, "manual-left");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
