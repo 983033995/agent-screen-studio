@@ -125,6 +125,7 @@ struct StudioZoomPoint: Codable, Equatable, Sendable {
     let y: Double
     let scale: Double
     let easing: String
+    var interpolation: String? = nil
 }
 
 struct StudioZoomSegment: Codable, Equatable, Identifiable, Sendable {
