@@ -383,6 +383,7 @@ export function createAgentScreenStudioServer(
         }).optional(),
         outputs: z
           .object({
+            mutedAudioSources: z.array(z.enum(["system", "microphone"])).max(2).optional(),
             renderConfig: z
               .object({
                 width: z.number().int().positive().optional(),

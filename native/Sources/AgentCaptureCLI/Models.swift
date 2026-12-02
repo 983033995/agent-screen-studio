@@ -5,6 +5,7 @@ import Foundation
 struct PermissionStatus: Codable, Sendable {
     let screenRecording: Bool
     let accessibility: Bool
+    let microphone: Bool
 }
 
 struct RectBox: Codable, Equatable, Sendable {
@@ -62,6 +63,27 @@ struct GeometryEpochInfo: Codable, Equatable, Sendable {
     let scaleFactor: Double
 }
 
+enum RecordingAudioSource: String, Codable, Sendable {
+    case system
+    case microphone
+}
+
+struct RecordingAudioTrack: Codable, Sendable {
+    let source: RecordingAudioSource
+    let index: Int
+}
+
+enum RecordAudioStatus: String, Codable, Sendable {
+    case interrupted
+    case resumed
+}
+
+struct RecordAudioWarningMessage: Encodable, Sendable {
+    let type = "audio_warning"
+    let source: RecordingAudioSource
+    let status: RecordAudioStatus
+}
+
 struct SessionManifest: Codable, Sendable {
     let schemaVersion: Int
     let sessionId: String
@@ -77,6 +99,7 @@ struct SessionManifest: Codable, Sendable {
     let window: WindowInfo
     let showsCursor: Bool
     let mediaPath: String
+    let audioTracks: [RecordingAudioTrack]?
     let eventsPath: String
     let geometryEpochs: [GeometryEpochInfo]?
     let captureMode: CaptureMode?
@@ -102,7 +125,8 @@ struct SessionManifest: Codable, Sendable {
         geometryEpochs: [GeometryEpochInfo]?,
         captureMode: CaptureMode? = nil,
         display: DisplayInfo? = nil,
-        excludedBundleIds: [String]? = nil
+        excludedBundleIds: [String]? = nil,
+        audioTracks: [RecordingAudioTrack]? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.sessionId = sessionId
@@ -118,6 +142,7 @@ struct SessionManifest: Codable, Sendable {
         self.window = window
         self.showsCursor = showsCursor
         self.mediaPath = mediaPath
+        self.audioTracks = audioTracks
         self.eventsPath = eventsPath
         self.geometryEpochs = geometryEpochs
         self.captureMode = captureMode

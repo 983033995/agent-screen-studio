@@ -45,6 +45,40 @@ enum SelfTester {
         }
     }
 
+    private static func testAudioCliFlags() throws {
+        for target in [["--window-id", "10"], ["--display-id", "1"],
+                       ["--display-id", "1", "--region", "0,0,200,200"]] {
+            let base = target + ["--out", "/tmp/s"]
+            for (flags, expected) in [
+                ([], CaptureAudioOptions()),
+                (["--system-audio"], CaptureAudioOptions(system: true)),
+                (["--microphone", "device"], CaptureAudioOptions(microphoneID: "device")),
+                (["--microphone", "device", "--system-audio"], CaptureAudioOptions(system: true, microphoneID: "device")),
+            ] {
+                let options = try parseRecordCliArgs(base + flags).get()
+                try expect(options.audio == expected, "Audio flags must stay independent in each target mode")
+            }
+            if case .success = parseRecordCliArgs(base + ["--microphone", "--system-audio"]) {
+                throw AssertionFailure(message: "Missing device must not consume the system audio flag")
+            }
+        }
+    }
+
+    private static func testAudioInterruption() throws {
+        var microphone = CaptureAudioRecorder.Delivery()
+        var system = CaptureAudioRecorder.Delivery()
+        let threshold = CaptureAudioRecorder.interruptionNs
+        try expect(microphone.check(at: threshold * 2) == nil, "Waiting for first sample is handled by the start deadline")
+        try expect(microphone.didAppend(at: 10) == nil && system.didAppend(at: 20) == nil, "Initial samples are not recoveries")
+        try expect(microphone.check(at: threshold + 9) == nil, "Do not warn before the threshold")
+        try expect(microphone.check(at: threshold + 10) == .interrupted, "Warn when the source stops delivering samples")
+        try expect(system.check(at: threshold + 10) == nil, "One source's failure must not affect the other source")
+        try expect(microphone.check(at: threshold + 11) == nil, "Warn just once per interruption")
+        try expect(microphone.didAppend(at: threshold + 12) == .resumed, "Only a successful append clears the warning")
+        try expect(microphone.didAppend(at: threshold + 13) == nil, "Do not repeat recovery")
+        try expect(microphone.check(at: 2 * threshold + 13) == .interrupted, "Detect a later interruption again")
+    }
+
     static func runAll() async -> SelfTestReport {
         let syncCases: [(String, () throws -> Void)] = [
             ("first_frame_anchor_compensates_delay", testFirstFrameAnchorDelay),
@@ -64,6 +98,8 @@ enum SelfTester {
             ("display_coord_normalization_and_negative_secondary_clipping", testDisplayCoordNormalizationAndNegativeClipping),
             ("display_max_pixel_width_scaling_and_scale_factor", testDisplayMaxPixelWidthScaling),
             ("display_cli_arg_parsing_and_mutual_exclusion", testDisplayCliArgParsing),
+            ("audio_cli_flags_are_explicit_and_independent", testAudioCliFlags),
+            ("audio_interruption_emits_once_then_resumes", testAudioInterruption),
             ("display_mode_geometry_and_auto_app_switch_debounce", testDisplayGeometryAndAutoAppSwitchDebounce),
             ("display_region_cli_parsing_and_bounds_validation", testDisplayRegionCliParsingAndBoundsValidation),
             ("display_region_source_rect_dimensions_focus_and_metadata", testDisplayRegionSourceRectDimensionsFocusAndMetadata),

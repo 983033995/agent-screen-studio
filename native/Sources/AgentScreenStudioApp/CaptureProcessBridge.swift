@@ -327,6 +327,9 @@ enum CaptureBridge {
         if options.fastEncode {
             args.append("--fast-export")
         }
+        for source in StudioAudioSource.allCases where options.mutedAudioSources.contains(source) {
+            args += ["--mute-audio", source.rawValue]
+        }
         if let ranges = options.sourceRanges {
             for range in ranges {
                 let bounds = "\(range.startMs):\(range.endMs)"
@@ -441,6 +444,7 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
     typealias ReadyHandler = @MainActor @Sendable (_ sessionId: String, _ outDir: String, _ geometryEpoch: Int) -> Void
     typealias StoppedHandler = @MainActor @Sendable (_ manifestPath: String?) -> Void
     typealias FailureHandler = @MainActor @Sendable (_ message: String) -> Void
+    typealias AudioWarningHandler = @MainActor @Sendable (_ source: StudioAudioSource, _ interrupted: Bool) -> Void
     typealias AutoFocusHandler = @MainActor @Sendable (_ focus: ObservedClickFocus) -> Void
 
     private final class EventMonitorTokenBox: @unchecked Sendable {
@@ -468,6 +472,7 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
     private let onReady: ReadyHandler
     private let onStopped: StoppedHandler
     private let onFailure: FailureHandler
+    private let onAudioWarning: AudioWarningHandler
 
     deinit {
         stateLock.lock()
@@ -498,7 +503,8 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
         target: StudioCaptureTarget,
         outDir: URL,
         fps: Int,
-        hideCursor: Bool
+        hideCursor: Bool,
+        audio: StudioCaptureAudioOptions = .init()
     ) -> [String] {
         var args = ["record"]
         switch target {
@@ -524,6 +530,7 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
             "--fps", String(fps),
             "--hide-cursor", hideCursor ? "true" : "false"
         ])
+        args += audio.arguments
         return args
     }
 
@@ -555,14 +562,17 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
         outDir: URL,
         fps: Int,
         hideCursor: Bool,
+        audio: StudioCaptureAudioOptions = .init(),
         onReady: @escaping ReadyHandler,
         onStopped: @escaping StoppedHandler,
-        onFailure: @escaping FailureHandler
+        onFailure: @escaping FailureHandler,
+        onAudioWarning: @escaping AudioWarningHandler = { _, _ in }
     ) throws {
         self.captureTarget = target
         self.onReady = onReady
         self.onStopped = onStopped
         self.onFailure = onFailure
+        self.onAudioWarning = onAudioWarning
 
         let proc = Process()
         proc.executableURL = agentCaptureURL
@@ -570,7 +580,8 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
             target: target,
             outDir: outDir,
             fps: fps,
-            hideCursor: hideCursor
+            hideCursor: hideCursor,
+            audio: audio
         )
 
         let stdinPipe = Pipe()
@@ -993,7 +1004,7 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
             let sessionId = envelope.sessionId ?? "session"
             let outDir = envelope.outDir ?? ""
             let epoch = envelope.geometryEpoch ?? 1
-            Task { @MainActor in
+            DispatchQueue.main.async {
                 self.onReady(sessionId, outDir, epoch)
             }
         case "stopped":
@@ -1001,7 +1012,7 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
             finished = true
             stateLock.unlock()
             let manifestPath = envelope.manifestPath
-            Task { @MainActor in
+            DispatchQueue.main.async {
                 self.onStopped(manifestPath)
             }
         case "result":
@@ -1011,6 +1022,10 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
                 stateLock.unlock()
                 cont?.resume(returning: data)
             }
+        case "audio_warning":
+            guard let source = envelope.source, let status = envelope.status,
+                  status == "interrupted" || status == "resumed" else { return }
+            DispatchQueue.main.async { self.onAudioWarning(source, status == "interrupted") }
         case "fatal":
             stateLock.lock()
             finished = true
@@ -1018,7 +1033,7 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
             let code = envelope.error?.code ?? "CAPTURE_FATAL"
             let msg = envelope.error?.message ?? "未知录制错误"
             failAllPendingResults(message: "[\(code)] \(msg)")
-            Task { @MainActor in
+            DispatchQueue.main.async {
                 self.onFailure("[\(code)] \(msg)")
             }
         default:

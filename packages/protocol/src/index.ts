@@ -13,6 +13,8 @@ export interface Point2D {
 export interface PermissionStatus {
   screenRecording: boolean;
   accessibility: boolean;
+  /** Absent for older native helpers. */
+  microphone?: boolean;
 }
 
 export interface WindowInfo {
@@ -56,6 +58,13 @@ export interface GeometryEpochInfo {
   scaleFactor: number;
 }
 
+export type RecordingAudioSource = "system" | "microphone";
+
+export interface RecordingAudioTrack {
+  source: RecordingAudioSource;
+  index: number;
+}
+
 export interface SessionManifest {
   schemaVersion: number;
   sessionId: string;
@@ -71,6 +80,7 @@ export interface SessionManifest {
   window: WindowInfo;
   showsCursor: boolean;
   mediaPath: string;
+  audioTracks?: RecordingAudioTrack[];
   eventsPath: string;
   geometryEpochs?: GeometryEpochInfo[];
   captureMode?: CaptureMode;
@@ -143,6 +153,12 @@ export interface RecordFatalMessage {
   error: RecordErrorInfo;
 }
 
+export interface RecordAudioWarningMessage {
+  type: "audio_warning";
+  source: RecordingAudioSource;
+  status: "interrupted" | "resumed";
+}
+
 export interface RecordResultMessage<T = unknown> {
   type: "result";
   requestId: string | null;
@@ -161,6 +177,7 @@ export interface RecordStoppedMessage {
 export type RecordStdoutMessage =
   | RecordReadyMessage
   | RecordFatalMessage
+  | RecordAudioWarningMessage
   | RecordResultMessage
   | RecordStoppedMessage;
 

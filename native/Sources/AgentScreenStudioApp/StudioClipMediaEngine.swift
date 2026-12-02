@@ -40,11 +40,20 @@ private struct PlacedCompositionSegment {
     let clipIndex: Int
     let clip: StudioClipItem
     let videoTrackID: CMPersistentTrackID
-    let audioTrackID: CMPersistentTrackID?
     let startCM: CMTime
     let endCM: CMTime
     let fadeInCM: CMTime
     let fadeOutCM: CMTime
+}
+
+private struct PlacedAudioLane {
+    let source: AVAssetTrack
+    let available: CMTimeRange
+    let origin: CMTime
+    let main: AVMutableCompositionTrack
+    let overlap: AVMutableCompositionTrack?
+    let mainParameters: AVMutableAudioMixInputParameters
+    let overlapParameters: AVMutableAudioMixInputParameters?
 }
 
 enum StudioClipMediaLoader {
@@ -169,13 +178,17 @@ enum StudioClipMediaLoader {
         url: URL,
         audioOverrideURL: URL? = nil,
         draft: StudioClipDraft,
-        fps: Double
+        fps: Double,
+        audioTracks: [StudioAudioTrack]? = nil,
+        mutedAudioSources: Set<StudioAudioSource> = []
     ) async throws -> StudioClipCompositionOutput {
         try await buildEditedComposition(
             url: url,
             audioOverrideURL: audioOverrideURL,
             clips: draft.clips,
-            fps: fps
+            fps: fps,
+            audioTracks: audioTracks,
+            mutedAudioSources: mutedAudioSources
         )
     }
 
@@ -183,7 +196,9 @@ enum StudioClipMediaLoader {
         url: URL,
         audioOverrideURL: URL? = nil,
         clips: [StudioClipItem],
-        fps: Double
+        fps: Double,
+        audioTracks: [StudioAudioTrack]? = nil,
+        mutedAudioSources: Set<StudioAudioSource> = []
     ) async throws -> StudioClipCompositionOutput {
         try Task.checkCancellation()
         guard !clips.isEmpty else {
@@ -239,26 +254,27 @@ enum StudioClipMediaLoader {
 
             let primaryAudioTracks = try await asset.loadTracks(withMediaType: .audio)
             try Task.checkCancellation()
-            var sourceAudio: AVAssetTrack? = primaryAudioTracks.first
-            var audioAvailable: CMTimeRange?
-            var isExternalAudio = false
-            if let candidate = sourceAudio {
+            let mutedTrackIDs: Set<CMPersistentTrackID>
+            if let audioTracks {
+                let bySource = try StudioPlaybackAudio.trackIDs(tracks: primaryAudioTracks, descriptors: audioTracks)
+                mutedTrackIDs = Set(mutedAudioSources.compactMap { bySource[$0] })
+            } else {
+                mutedTrackIDs = []
+            }
+            var sources: [(track: AVAssetTrack, range: CMTimeRange, origin: CMTime)] = []
+            for candidate in primaryAudioTracks where !mutedTrackIDs.contains(candidate.trackID) {
                 let range = try await candidate.load(.timeRange)
                 if range.duration > .zero {
-                    audioAvailable = range
-                } else {
-                    sourceAudio = nil
+                    sources.append((candidate, range, videoAvailable.start))
                 }
             }
-            if sourceAudio == nil, let audioBox {
+            if sources.isEmpty, audioTracks == nil, let audioBox {
                 let extTracks = try await audioBox.asset.loadTracks(withMediaType: .audio)
                 try Task.checkCancellation()
                 if let extAudio = extTracks.first {
                     let range = try await extAudio.load(.timeRange)
                     if range.duration > .zero {
-                        sourceAudio = extAudio
-                        audioAvailable = range
-                        isExternalAudio = true
+                        sources.append((extAudio, range, range.start))
                     }
                 }
             }
@@ -297,24 +313,19 @@ enum StudioClipMediaLoader {
                 compVideoB = nil
             }
 
-            let hasAudio = sourceAudio != nil && audioAvailable != nil
-            let compAudioA: AVMutableCompositionTrack?
-            let compAudioB: AVMutableCompositionTrack?
-            if hasAudio {
-                compAudioA = composition.addMutableTrack(
-                    withMediaType: .audio,
-                    preferredTrackID: kCMPersistentTrackID_Invalid
-                )
-                compAudioB = hasCrossDissolve
-                    ? composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
-                    : nil
-            } else {
-                compAudioA = nil
-                compAudioB = nil
+            func addAudioTrack() throws -> AVMutableCompositionTrack {
+                guard let track = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                    throw CaptureBridgeError.processFailed("无法创建声音拼接轨道。")
+                }
+                return track
             }
-
-            let audioParamsA = compAudioA.map { AVMutableAudioMixInputParameters(track: $0) }
-            let audioParamsB = compAudioB.map { AVMutableAudioMixInputParameters(track: $0) }
+            let audioLanes = try sources.map { source in
+                let main = try addAudioTrack()
+                let overlap = hasCrossDissolve ? try addAudioTrack() : nil
+                return PlacedAudioLane(source: source.track, available: source.range, origin: source.origin,
+                    main: main, overlap: overlap, mainParameters: AVMutableAudioMixInputParameters(track: main),
+                    overlapParameters: overlap.map { AVMutableAudioMixInputParameters(track: $0) })
+            }
 
             var preparedClips: [(clip: StudioClipItem, rawRange: CMTimeRange, targetDuration: CMTime)] = []
             preparedClips.reserveCapacity(clips.count)
@@ -396,8 +407,6 @@ enum StudioClipMediaLoader {
 
                 let useB = hasCrossDissolve && (idx % 2 == 1)
                 let videoTrack = (useB ? compVideoB : nil) ?? compVideoA
-                let audioTrack = (useB ? compAudioB : nil) ?? compAudioA
-                let audioParams = (useB ? audioParamsB : nil) ?? audioParamsA
 
                 try videoTrack.insertTimeRange(rawVideoRange, of: sourceVideo, at: outputStartCM)
                 if abs(speed - 1.0) >= 0.001 {
@@ -407,10 +416,13 @@ enum StudioClipMediaLoader {
                     )
                 }
 
-                if let sourceAudio, let audioTrack, let audioAvailable {
-                    let refAudioOrigin = isExternalAudio ? audioAvailable.start : videoAvailable.start
-                    let targetAudioStart = refAudioOrigin + (clampedStart - videoAvailable.start)
-                    let targetAudioEnd = refAudioOrigin + (clampedEnd - videoAvailable.start)
+                for lane in audioLanes {
+                    let sourceAudio = lane.source
+                    let audioAvailable = lane.available
+                    let audioTrack = (useB ? lane.overlap : nil) ?? lane.main
+                    let audioParams = (useB ? lane.overlapParameters : nil) ?? lane.mainParameters
+                    let targetAudioStart = lane.origin + (clampedStart - videoAvailable.start)
+                    let targetAudioEnd = lane.origin + (clampedEnd - videoAvailable.start)
                     let audioStart = max(targetAudioStart, audioAvailable.start)
                     let audioEnd = min(targetAudioEnd, audioAvailable.end)
                     if audioEnd > audioStart {
@@ -433,7 +445,7 @@ enum StudioClipMediaLoader {
                         }
                     }
 
-                    if let audioParams {
+                    do {
                         if overlapInCM > .zero {
                             audioParams.setVolumeRamp(
                                 fromStartVolume: 0.0,
@@ -471,7 +483,6 @@ enum StudioClipMediaLoader {
                         clipIndex: idx,
                         clip: clip,
                         videoTrackID: videoTrack.trackID,
-                        audioTrackID: audioTrack?.trackID,
                         startCM: outputStartCM,
                         endCM: outputEndCM,
                         fadeInCM: fadeInCM,
@@ -500,8 +511,8 @@ enum StudioClipMediaLoader {
             }
 
             let audioMix: AVAudioMix?
-            let activeAudioParams = [audioParamsA, audioParamsB].compactMap { $0 }
-            if hasAudio && !activeAudioParams.isEmpty && (hasVideoEffects || hasCrossDissolve) {
+            let activeAudioParams = audioLanes.flatMap { [$0.mainParameters, $0.overlapParameters].compactMap { $0 } }
+            if !activeAudioParams.isEmpty && (hasVideoEffects || audioLanes.count > 1) {
                 let mix = AVMutableAudioMix()
                 mix.inputParameters = activeAudioParams
                 audioMix = mix
@@ -515,7 +526,7 @@ enum StudioClipMediaLoader {
                 videoComposition: videoComposition,
                 audioMix: audioMix,
                 durationMs: durationMs,
-                hasAudio: hasAudio,
+                hasAudio: !audioLanes.isEmpty,
                 renderSize: renderSize,
                 fps: resolvedFps
             )

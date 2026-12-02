@@ -740,6 +740,7 @@ struct MainStudioView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             recordingControlIsland
+            StudioAudioInterruptionText(sources: viewModel.interruptedAudio)
         }
     }
 
@@ -851,6 +852,9 @@ struct MainStudioView: View {
                 .disabled(viewModel.recordingState.isBusy || targetMissing)
                 .opacity(targetMissing ? 0.45 : 1.0)
                 .help("开始录制所选目标 (⌘R)")
+
+                StudioRecordingAudioControls(viewModel: viewModel)
+                    .controlSize(.small)
 
                 Rectangle().fill(palette.pillDivider).frame(width: 1, height: 16)
 
@@ -1155,7 +1159,9 @@ struct MainStudioView: View {
                     },
                     onRevealInFinder: {
                         viewModel.revealSessionInFinder(session)
-                    }
+                    },
+                    mutedAudioSources: viewModel.reviewMutedAudio[session.sessionDir] ?? [],
+                    audioControls: { StudioReviewAudioControls(viewModel: viewModel, session: session, inEditor: true) }
                 )
                 .id(session.sessionId)
             } else {
@@ -1274,6 +1280,8 @@ struct MainStudioView: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(palette.textPrimary)
                 .disabled(session.editedVideoURL == nil)
+
+                StudioReviewAudioControls(viewModel: viewModel, session: session)
 
                 Button("进入剪辑") {
                     enterClipEditor(for: session)

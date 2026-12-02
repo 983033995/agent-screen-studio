@@ -32,6 +32,7 @@ enum StudioClipEditroomSelfTests {
         [
             ("editroom_store_undo_redo_and_coalescing", testStoreUndoRedoAndCoalescing),
             ("editroom_real_mov_composition_audio_sync_and_mp4_export", testRealCompositionAndExport),
+            ("editroom_named_audio_lanes_and_mutes", testNamedAudioLanes),
             ("editroom_video_only_mov_export_succeeds_without_audio", testVideoOnlyMovExport),
             ("editroom_store_preview_persistence_export_consistency", testStoreRealPreviewPersistenceAndExport),
         ]
@@ -308,6 +309,44 @@ enum StudioClipEditroomSelfTests {
         store.redo()
         try assertCondition(abs(store.draft.clips[1].colorGrade.brightness - 0.25) < 0.001, "Redo should restore coalesced color drag")
         store.teardown()
+    }
+
+    private static func testNamedAudioLanes() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("editroom-audio-lanes-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let dualURL = dir.appendingPathComponent("dual.mov")
+        let process = Process()
+        process.executableURL = RuntimePathResolver.resolve().ffmpegURL ?? URL(fileURLWithPath: "/usr/bin/env")
+        let args = ["-v", "error", "-f", "lavfi", "-i", "color=size=64x64:rate=30:duration=3",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3",
+                    "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=3",
+                    "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "libx264", "-c:a", "aac", dualURL.path]
+        process.arguments = process.executableURL?.path == "/usr/bin/env" ? ["ffmpeg"] + args : args
+        try process.run()
+        process.waitUntilExit()
+        try assertCondition(process.terminationStatus == 0, "FFmpeg could not create the dual-track fixture")
+
+        let descriptors = [StudioAudioTrack(source: .system, index: 0), StudioAudioTrack(source: .microphone, index: 1)]
+        let asset = AVURLAsset(url: dualURL)
+        let ids = try await StudioPlaybackAudio.trackIDs(asset: asset, descriptors: descriptors)
+        try assertCondition(Set(ids.values).count == 2, "Raw review must distinguish the original audio tracks")
+        var draft = StudioClipDraft(durationMs: 3000)
+        try draft.split(at: 1500)
+        try draft.setTransitionOut(StudioClipTransition(kind: .crossDissolve, durationMs: 200), forClipAt: 0)
+        for muted: Set<StudioAudioSource> in [[], [.system], [.microphone], [.system, .microphone]] {
+            let composed = try await StudioClipMediaLoader.buildEditedComposition(url: dualURL, draft: draft, fps: 30,
+                audioTracks: descriptors, mutedAudioSources: muted)
+            let lanes = try await composed.composition.loadTracks(withMediaType: .audio)
+            let expected = Set(ids.filter { !muted.contains($0.key) }.map(\.value))
+            let retained = Set(lanes.flatMap(\.segments)
+                .filter { !$0.isEmpty }.map(\.sourceTrackID))
+            try assertCondition(retained == expected && lanes.count == 2 * expected.count,
+                "Both sides of a cross dissolve must use only the retained sources")
+            try assertCondition((composed.audioMix?.inputParameters.count ?? 0) == lanes.count,
+                "Every retained lane needs the transition ramps")
+        }
     }
 
     private static func testRealCompositionAndExport() async throws {

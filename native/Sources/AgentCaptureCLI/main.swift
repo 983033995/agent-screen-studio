@@ -9,11 +9,14 @@ private func printHelp() {
       agent-capture permissions
       agent-capture list-windows [--app <name>]
       agent-capture list-displays
+      agent-capture list-microphones
       agent-capture inspect-ax --pid <pid> [--window-id <id>] [--query <text>] [--max-depth <n>] [--limit <n>]
       agent-capture act --action <move|click|right_click|type|scroll> [--x <num> --y <num>] [--text <str>] [--delta-y <num>] [--duration-ms <num>]
       agent-capture record --window-id <id> --out <session-dir> [--fps 60] [--hide-cursor true|false] [--duration <sec>]
       agent-capture record --display-id <id> --out <session-dir> [--region <x,y,w,h>] [--exclude-bundle-id <id>]... [--max-pixel-width 3840] [--fps 60] [--hide-cursor true|false] [--duration <sec>]
       agent-capture self-test
+
+    Audio is off by default. Add --system-audio and/or --microphone <device-id> to record.
     """
     Swift.print(text)
 }
@@ -34,6 +37,7 @@ struct RecordCliOptions: Sendable, Equatable {
     let fps: Int
     let hideCursor: Bool
     let durationSec: Double
+    var audio = CaptureAudioOptions()
 }
 
 struct RecordCliParseError: Error, Equatable, Sendable {
@@ -50,6 +54,7 @@ func parseRecordCliArgs(_ args: [String]) -> Result<RecordCliOptions, RecordCliP
     var fps = 60
     var hideCursor = true
     var durationSec = 0.0
+    var audio = CaptureAudioOptions()
 
     var i = 0
     while i < args.count {
@@ -94,6 +99,14 @@ func parseRecordCliArgs(_ args: [String]) -> Result<RecordCliOptions, RecordCliP
                 return .failure(RecordCliParseError(message: "Invalid --duration value"))
             }
             durationSec = parsed
+        case "--system-audio":
+            audio.system = true
+        case "--microphone":
+            guard audio.microphoneID == nil, let v = nextVal(), !v.hasPrefix("--"),
+                  !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .failure(RecordCliParseError(message: "--microphone requires one device ID from list-microphones"))
+            }
+            audio.microphoneID = v
         default:
             return .failure(RecordCliParseError(message: "Unknown record option: \(flag)"))
         }
@@ -122,7 +135,8 @@ func parseRecordCliArgs(_ args: [String]) -> Result<RecordCliOptions, RecordCliP
             outPath: outPath,
             fps: fps,
             hideCursor: hideCursor,
-            durationSec: durationSec
+            durationSec: durationSec,
+            audio: audio
         ))
     }
 
@@ -151,7 +165,8 @@ func parseRecordCliArgs(_ args: [String]) -> Result<RecordCliOptions, RecordCliP
             outPath: outPath,
             fps: fps,
             hideCursor: hideCursor,
-            durationSec: durationSec
+            durationSec: durationSec,
+            audio: audio
         ))
     }
 
@@ -1325,6 +1340,8 @@ struct AgentCaptureMain {
             let windows = WindowInspector.listWindows(appFilter: appFilter)
             JSONOut.printPretty(windows)
 
+        case "list-microphones":
+            JSONOut.emitLine(CaptureMicrophones.devices().map { CaptureMicrophoneInfo(id: $0.uniqueID, name: $0.localizedName) })
         case "list-displays":
             let displays = WindowInspector.listDisplays()
             JSONOut.printPretty(displays)
@@ -1468,8 +1485,9 @@ struct AgentCaptureMain {
                     exit(1)
                 }
 
-                let readyMsg = try await engine.start()
+                let readyMsg = try await engine.start(audio: parsedOptions.audio)
                 JSONOut.emitLine(readyMsg)
+                engine.startAudioMonitoring()
 
                 if parsedOptions.durationSec > 0 {
                     try await Task.sleep(nanoseconds: UInt64(parsedOptions.durationSec * 1_000_000_000))
