@@ -804,7 +804,7 @@ final class StudioClipEditorStore: ObservableObject {
         }
     }
 
-    func exportEditedMP4(to customURL: URL? = nil, render: @escaping (StudioClipDraft) async throws -> URL, onSaveDraft: (() -> Void)? = nil) {
+    func exportEditedMP4(to customURL: URL? = nil, render: @escaping (StudioClipDraft) async throws -> URL, onSaveDraft: (() -> Void)? = nil, onRendered: ((URL) throws -> Void)? = nil) {
         guard canEditDraft, !isExportingMP4, let session else { return }
         exportTask?.cancel()
         pause()
@@ -840,6 +840,7 @@ final class StudioClipEditorStore: ObservableObject {
                 self.exportProgress = 1
                 self.lastExportedURL = finalURL
                 self.statusNote = "成片已导出：\(finalURL.lastPathComponent)"
+                try onRendered?(finalURL)
             } catch is CancellationError {
                 guard let self, self.sessionEpoch == activeEpoch else { return }
                 self.isExportingMP4 = false

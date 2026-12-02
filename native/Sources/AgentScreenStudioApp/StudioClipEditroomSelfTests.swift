@@ -428,6 +428,31 @@ enum StudioClipEditroomSelfTests {
         let px2 = sampleCenterRGB(cg2)
         try assertCondition(px2.r > 180 && px2.g < 60 && px2.b < 60,
                             "Clip 2 (duplicated RED identity) pixel mismatch: \(px2)")
+
+        // Independently decode the editor composition and encoded movie on both sides
+        // of its transitions. H.264 may change channel levels but not cut timing.
+        let previewFrames = AVAssetImageGenerator(asset: composed.composition)
+        previewFrames.videoComposition = composed.videoComposition
+        previewFrames.requestedTimeToleranceBefore = .zero
+        previewFrames.requestedTimeToleranceAfter = .zero
+        for frame: Int64 in [8, 9, 12, 14, 15, 38, 39, 40] {
+            let time = CMTime(value: frame, timescale: 30)
+            let preview = try await previewFrames.image(at: time)
+            let output = try await generator.image(at: time)
+            let p = sampleCenterRGB(preview.image), e = sampleCenterRGB(output.image)
+            let error = max(abs(Int(p.r) - Int(e.r)), abs(Int(p.g) - Int(e.g)), abs(Int(p.b) - Int(e.b)))
+            try assertCondition(abs(preview.actualTime.seconds - output.actualTime.seconds) <= 1.0 / 30 && error <= 18,
+                                "Preview/export differ at frame \(frame): preview \(p), output \(e)")
+        }
+
+        // A second render must not change the file being reviewed or the copy saved from it.
+        let firstTake = try Data(contentsOf: exportedURL)
+        let proof = try StudioMovieProof(renderedMovie: exportedURL)
+        try Data("subsequent take".utf8).write(to: exportedURL, options: .atomic)
+        let reviewedCopy = dir.appendingPathComponent("reviewed.mp4")
+        try await StudioMovieExport.copyMovie(proof.url, to: reviewedCopy, sessionDir: dir.appendingPathComponent("session"))
+        let savedTake = try Data(contentsOf: reviewedCopy)
+        try assertCondition(savedTake == firstTake, "Saving a reviewed take must copy the checked MP4 bytes without re-rendering")
     }
 
     private static func testVideoOnlyMovExport() async throws {

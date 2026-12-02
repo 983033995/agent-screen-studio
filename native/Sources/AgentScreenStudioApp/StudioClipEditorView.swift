@@ -4,6 +4,7 @@ import SwiftUI
 
 @MainActor
 private final class ClipEditorPopoverState: ObservableObject {
+    @Published var movieProof: StudioMovieProof?
     @Published var showMoreToolsPopover = false
     @Published var showSpeedPopover = false
     @Published var showColorPopover = false
@@ -105,6 +106,9 @@ struct StudioClipEditorView: View {
             store.teardown()
             onUnsavedChangesChanged?(false)
         }
+        .sheet(item: $popoverState.movieProof) { proof in
+            StudioMovieProofView(proof: proof, sessionDir: session.sessionDir)
+        }
         .onChange(of: closeRequest) { _, _ in
             requestClose()
         }
@@ -162,7 +166,9 @@ struct StudioClipEditorView: View {
             .accessibilityLabel("剪辑预览模式")
 
             Button {
-                store.exportEditedMP4(render: renderMovie, onSaveDraft: onSave)
+                store.exportEditedMP4(render: renderMovie, onSaveDraft: onSave, onRendered: { url in
+                    popoverState.movieProof = try StudioMovieProof(renderedMovie: url)
+                })
             } label: {
                 if store.isExportingMP4 {
                     HStack(spacing: 5) {
@@ -171,12 +177,12 @@ struct StudioClipEditorView: View {
                             .monospacedDigit()
                     }
                 } else {
-                    Label("导出成片", systemImage: "film.stack")
+                    Label("导出并审片", systemImage: "film.stack")
                 }
             }
             .buttonStyle(StudioPrimaryActionButtonStyle(tone: .secondaryDark, compact: true))
             .disabled(!store.canEditDraft || store.loadedMedia == nil || store.mediaError != nil)
-            .help("按当前预览的序列、倍速、调色、转场与对齐音轨直接导出 MP4")
+            .help("用当前草稿导出 MP4，直接检查最终画面与声音，可保存完全相同的副本")
             .accessibilityLabel("导出剪辑成片 MP4")
 
             Button {

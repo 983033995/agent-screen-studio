@@ -1,0 +1,87 @@
+import AppKit
+import AVKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// Pin the exact encoded take under review, even if the session is exported again.
+final class StudioMovieProof: Identifiable {
+    let id = UUID()
+    let url: URL
+    private let directory: URL
+
+    init(renderedMovie: URL) throws {
+        let fm = FileManager.default
+        directory = fm.temporaryDirectory.appendingPathComponent("studio-proof-\(id.uuidString)", isDirectory: true)
+        url = directory.appendingPathComponent("screen-edited.mp4")
+        try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        do {
+            try fm.copyItem(at: renderedMovie, to: url)
+        } catch {
+            try? fm.removeItem(at: directory)
+            throw error
+        }
+    }
+
+    deinit { try? FileManager.default.removeItem(at: directory) }
+}
+
+@MainActor
+private final class StudioMovieProofPlayback: ObservableObject {
+    let player = AVPlayer()
+    @Published var message: String?
+    @Published var saving = false
+    @Published var playable = false
+}
+
+struct StudioMovieProofView: View {
+    let proof: StudioMovieProof
+    let sessionDir: URL
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var playback = StudioMovieProofPlayback()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("成片审阅").font(.headline)
+            Text("正在检查本次导出的 MP4。保存副本会保留当前看到的画面和声音。")
+                .font(.callout).foregroundStyle(.secondary)
+            VideoPlayer(player: playback.player)
+                .frame(minWidth: 510, minHeight: 285)
+            if let message = playback.message { Text(message).textSelection(.enabled) }
+            HStack {
+                Spacer()
+                Button("保存这版的副本…") { saveCopy() }.disabled(!playback.playable || playback.saving)
+                Button("返回剪辑") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(18)
+        .task(id: proof.id) {
+            let asset = AVURLAsset(url: proof.url)
+            do {
+                guard try await asset.load(.isPlayable), !(try await asset.loadTracks(withMediaType: .video)).isEmpty else {
+                    throw CaptureBridgeError.processFailed("无法播放本次导出的成片。")
+                }
+                try Task.checkCancellation()
+                playback.player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
+                playback.playable = true
+            } catch is CancellationError {
+                return
+            } catch { playback.message = error.localizedDescription }
+        }
+        .onDisappear { playback.player.pause(); playback.player.replaceCurrentItem(with: nil) }
+    }
+
+    private func saveCopy() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.mpeg4Movie]
+        panel.nameFieldStringValue = proof.url.lastPathComponent
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        playback.saving = true
+        Task {
+            defer { playback.saving = false }
+            do {
+                try await StudioMovieExport.copyMovie(proof.url, to: destination, sessionDir: sessionDir)
+                playback.message = "已保存：\(destination.lastPathComponent)"
+            } catch { playback.message = error.localizedDescription }
+        }
+    }
+}
