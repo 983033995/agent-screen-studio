@@ -274,14 +274,27 @@ struct StudioClipEditorView: View {
 
             if store.permitsRawFrames, store.session?.id == session.id {
                 GeometryReader { geometry in
+                    let factor = cameraSample.scale
+                    let limit = (factor - 1) / 2
+                    let dx = min(limit, max(-limit, (0.5 - cameraSample.x) * factor))
+                    let dy = min(limit, max(-limit, (0.5 - cameraSample.y) * factor))
                     VideoPlayer(player: store.player)
-                        .scaleEffect(cameraSample.scale)
-                        .offset(x: (0.5 - cameraSample.x) * geometry.size.width * cameraSample.scale,
-                                y: (0.5 - cameraSample.y) * geometry.size.height * cameraSample.scale)
+                        .scaleEffect(factor)
+                        .offset(x: dx * geometry.size.width, y: dy * geometry.size.height)
                         .frame(width: geometry.size.width, height: geometry.size.height)
                         .clipped()
                         .opacity(store.mediaError == nil ? 1 : 0.18)
+                        .simultaneousGesture(DragGesture(minimumDistance: 2).modifiers(.option).onEnded { drag in
+                            guard store.canEditDraft, cameraEditor.selectedSegment != nil,
+                                  geometry.size.width > 0, geometry.size.height > 0 else { return }
+                            let x = 0.5 + (drag.location.x / geometry.size.width - 0.5 - dx) / factor
+                            let y = 0.5 + (drag.location.y / geometry.size.height - 0.5 - dy) / factor
+                            cameraEditor.setSelectedFocus(x: min(1, max(0, x)), y: min(1, max(0, y)), at: cameraSourceMs)
+                        })
+                        .help("按住 Option 在画面上拖动，松开时设置所选镜头的焦点")
                 }
+                .aspectRatio(CGFloat(session.manifest.sourceWidth) / CGFloat(max(1, session.manifest.sourceHeight)), contentMode: .fit)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 

@@ -656,7 +656,7 @@ enum StudioClipEditroomSelfTests {
         try Data((event + "\n").utf8).write(to: dir.appendingPathComponent("events.jsonl"))
         let rawFrames = AVAssetImageGenerator(asset: AVURLAsset(url: rawMOV))
         let firstRaw = try await rawFrames.image(at: .zero).image
-        try assertCondition(try containsPrivacyMarker(firstRaw), "Synthetic source is missing its bright magenta privacy marker")
+        try assertCondition(try fixturePixels(firstRaw).marker > 0, "Synthetic source is missing its bright magenta privacy marker")
         // Capture a pending stitched rebuild, then add a mask. Neither switching back to
         // source nor retrying the stitched item may reinstall unprotected frames.
         store.setPreviewStitched(false)
@@ -709,20 +709,15 @@ enum StudioClipEditroomSelfTests {
         try assertCondition(frameCount > 30, "Production proof is unexpectedly short")
         for index in 0..<frameCount {
             let image = try await frames.image(at: CMTime(value: Int64(index), timescale: 30)).image
-            try assertCondition(try !containsPrivacyMarker(image), "Privacy marker visible in production proof frame \(index)")
+            let pixels = try fixturePixels(image)
+            try assertCondition(pixels.marker == 0, "Privacy marker visible in production proof frame \(index)")
+            // The camera may correctly centre on the mask. The rest of the frame
+            // must still contain the source colours, including during transitions.
+            try assertCondition(pixels.picture > 200, "Surrounding picture missing from frame \(index): \(pixels.picture) coloured pixels")
         }
 
         let persisted = try StudioClipDraft.load(from: dir, durationMs: 3000)
         try assertCondition(persisted == store.draft, "Persisted edit-draft.json must match active store draft")
-        let frames = AVAssetImageGenerator(asset: AVURLAsset(url: exportedURL))
-        frames.requestedTimeToleranceAfter = .zero
-        frames.requestedTimeToleranceBefore = .zero
-        let transition = persisted.timelinePlacements()[1].outputStartMs
-        for ms in [max(0, transition - 34), transition, transition + 100, transition + 266] {
-            let frame = CMTime(value: Int64((Double(ms) * 0.03).rounded()), timescale: 30)
-            let pixel = sampleCenterRGB(try await frames.image(at: frame).image)
-            try assertCondition(max(pixel.r, pixel.g, pixel.b) < 65, "An unmasked primary color reached the transition at \(ms) ms")
-        }
         try store.savePrivacy(original, replacing: protected)
         try assertCondition(store.permitsRawFrames, "Explicit deletion must restore preview eligibility")
 
@@ -754,7 +749,7 @@ enum StudioClipEditroomSelfTests {
         return (raw[offset], raw[offset + 1], raw[offset + 2])
     }
 
-    private static func containsPrivacyMarker(_ image: CGImage) throws -> Bool {
+    private static func fixturePixels(_ image: CGImage) throws -> (marker: Int, picture: Int) {
         let w = 160, h = 90
         var bytes = [UInt8](repeating: 0, count: w * h * 4)
         guard let ctx = CGContext(data: &bytes, width: w, height: h, bitsPerComponent: 8,
@@ -762,7 +757,13 @@ enum StudioClipEditroomSelfTests {
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
         else { throw CaptureBridgeError.processFailed("Could not sample fixture pixels") }
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-        return stride(from: 0, to: bytes.count, by: 4).contains { bytes[$0] > 190 && bytes[$0+1] < 70 && bytes[$0+2] > 190 }
+        var marker = 0, picture = 0
+        for i in stride(from: 0, to: bytes.count, by: 4) {
+            let r = Int(bytes[i]), g = Int(bytes[i+1]), b = Int(bytes[i+2])
+            if r > 190 && g < 70 && b > 190 { marker += 1 }
+            if max(r, g, b) - min(r, g, b) > 85 { picture += 1 }
+        }
+        return (marker, picture)
     }
 
     private static func generateSyntheticMov(url: URL, includeAudio: Bool, privacyMarker: Bool = false) async throws {

@@ -255,6 +255,8 @@ export interface PrivacyTrackV1 {
 }
 
 export interface CameraPlan {
+  /** If true, retain the edited zoom segments when rebuilding the rest of the plan. */
+  editorCameraPlanOverride?: boolean;
   schemaVersion: 1;
   sessionId: string;
   durationMs: number;

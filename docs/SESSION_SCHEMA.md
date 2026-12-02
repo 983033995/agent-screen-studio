@@ -6,6 +6,7 @@
 - `media/screen.mov`：无内嵌系统光标的原片（`showsCursor = false`）
 - `events.jsonl`：按时间顺序追加的语义焦点与交互事件
 - `camera_plan.json`：由 `CameraPlanner` 生成的声明式运镜、伪光标与遮罩计划
+  - 可选 `editorCameraPlanOverride: true` 表示保留本会话手工编辑的 `zoomSegments`（源时间，毫秒）。再次导出时，光标和隐私遮罩仍从当前事件和脱敏轨重新计算，不能用旧计划覆盖。
 
 ## 1. 坐标系与时钟约定
 

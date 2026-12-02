@@ -24,13 +24,15 @@ test("edited camera plan replaces only zoom segments in the fresh export plan", 
     cursorTrack: [], masks: [],
   };
   const edited = [{ id: "manual-left", startMs: 100, endMs: 900, reason: "manual", triggerActionIds: [], points: [] }];
-  const result = applyEditorCameraPlanOverride(fresh, { editorCameraPlanOverride: true, zoomSegments: edited });
+  const saved = { ...fresh, editorCameraPlanOverride: true, zoomSegments: edited };
+  const result = applyEditorCameraPlanOverride(fresh, saved);
   assert.deepEqual(result.zoomSegments, edited);
   assert.deepEqual(result.cursorTrack, fresh.cursorTrack);
   assert.deepEqual(result.masks, fresh.masks);
   assert.equal((result as typeof result & { editorCameraPlanOverride?: boolean }).editorCameraPlanOverride, true);
   assert.deepEqual(applyEditorCameraPlanOverride(fresh, { zoomSegments: edited }), fresh);
   assert.throws(() => applyEditorCameraPlanOverride(fresh, { editorCameraPlanOverride: true }), ExportSessionError);
+  assert.throws(() => applyEditorCameraPlanOverride(fresh, { ...saved, sessionId: "other" }), ExportSessionError);
 });
 
 function createFakeAgentCaptureScript(dir: string): string {
@@ -473,6 +475,13 @@ test("MCP display mode lists displays, refuses input and exports the shared time
     assert.equal(camera.zoomSegments[0].points[1].interpolation, "step");
     const recipe = JSON.parse(fs.readFileSync(stopped.ffmpegRecipePath as string, "utf8"));
     assert.match(recipe.filterGraph, /zoompan=.*trim=start_frame=12:end_frame=120.*geq=/);
+    camera.editorCameraPlanOverride = true;
+    camera.zoomSegments = [];
+    fs.writeFileSync(stopped.cameraPlanPath as string, JSON.stringify(camera));
+    const replanned = await call("stop_and_plan", { sessionId });
+    const reopened = JSON.parse(fs.readFileSync(replanned.cameraPlanPath as string, "utf8"));
+    assert.deepEqual(reopened.zoomSegments, [], "MCP must retain the user's removal of the automatic camera move");
+    assert.equal(reopened.editorCameraPlanOverride, true);
   } finally {
     await close();
     fs.rmSync(dir, { recursive: true, force: true });

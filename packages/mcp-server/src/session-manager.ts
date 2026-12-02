@@ -24,7 +24,7 @@ import {
   type ExtendedSessionManifest,
 } from "@agent-screen-studio/renderer";
 import type { RenderConfig } from "@agent-screen-studio/protocol";
-import { PRIVACY_TRACK_FILE, readPrivacyTrack, verifyMaskMedia, compileExportTimeline, ExportSessionError, selectExportAudioTracks, resolveFFprobeBin, TIMELINE_PROJECT_FILE, writeLongFFmpegFilterScript } from "./export-session.js";
+import { PRIVACY_TRACK_FILE, readPrivacyTrack, restoreEditedCamera, verifyMaskMedia, compileExportTimeline, ExportSessionError, selectExportAudioTracks, resolveFFprobeBin, TIMELINE_PROJECT_FILE, writeLongFFmpegFilterScript } from "./export-session.js";
 
 export type ActionEffect = "none" | "partial" | "applied" | "unknown";
 
@@ -1230,6 +1230,7 @@ export class SessionManager {
       let timeline: ReturnType<typeof compileExportTimeline>;
       try {
         plan = planner(manifest, events, input.plannerOptions, readPrivacyTrack(session.sessionDir, manifest, events));
+        plan = restoreEditedCamera(session.sessionDir, plan);
         if (shouldEncode) await verifyMaskMedia(ffprobeBin, mediaAbsPath, manifest, plan.masks);
         timeline = compileExportTimeline(manifest, plan, events, input.editOptions);
       } catch (err) {

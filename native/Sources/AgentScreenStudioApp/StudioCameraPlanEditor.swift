@@ -99,11 +99,11 @@ final class StudioCameraPlanEditorStore: ObservableObject {
     }
 
     func cameraSample(at sourceMs: Int) -> StudioCameraSample {
-        guard let seg = segments.first(where: { sourceMs >= $0.startMs && sourceMs <= $0.endMs }), !seg.points.isEmpty else { return StudioCameraSample() }
+        guard let seg = segments.first(where: { sourceMs >= $0.startMs && sourceMs < $0.endMs }), !seg.points.isEmpty else { return StudioCameraSample() }
         let points = seg.points.sorted { $0.tMs < $1.tMs }
         guard let first = points.first else { return StudioCameraSample() }
         if sourceMs <= first.tMs { return StudioCameraSample(x: first.x, y: first.y, scale: first.scale) }
-        for pair in zip(points, points.dropFirst()) where sourceMs <= pair.1.tMs {
+        for pair in zip(points, points.dropFirst()) where sourceMs < pair.1.tMs {
             let span = max(1, pair.1.tMs - pair.0.tMs)
             let t = min(1, max(0, Double(sourceMs - pair.0.tMs) / Double(span)))
             let weight = pair.1.interpolation == "step" ? 0 : Self.easing(t, pair.1.easing)
@@ -120,9 +120,17 @@ final class StudioCameraPlanEditorStore: ObservableObject {
     func save() throws {
         guard isDirty else { return }
         let url = sessionDir.appendingPathComponent("camera_plan.json")
-        let data = try Data(contentsOf: url)
-        guard var root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw CaptureBridgeError.processFailed("运镜方案格式无效，未保存编辑。")
+        var root: [String: Any]
+        do {
+            guard let loaded = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any] else {
+                throw CaptureBridgeError.processFailed("运镜方案格式无效，未保存编辑。")
+            }
+            root = loaded
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            let manifest = try JSONDecoder().decode(StudioSessionManifest.self,
+                from: Data(contentsOf: sessionDir.appendingPathComponent("manifest.json")))
+            root = ["schemaVersion": 1, "sessionId": manifest.sessionId, "durationMs": durationMs,
+                    "fps": manifest.fps, "cursorTrack": [], "masks": []]
         }
         let existing = root["zoomSegments"] as? [[String: Any]] ?? []
         let previousByID = Dictionary(existing.compactMap { dict -> (String, [String: Any])? in
@@ -191,7 +199,7 @@ final class StudioCameraPlanEditorStore: ObservableObject {
             return 1 + (overshoot + 1) * shifted * shifted * shifted + overshoot * shifted * shifted
         case "smootherstep": return u * u * u * (u * (u * 6 - 15) + 10)
         default:
-            let normalization = 1 - 8 * exp(-7)
+            let normalization: Double = 1 - 8 * exp(-7.0 as Double)
             return (1 - (1 + 7 * u) * exp(-7 * u)) / normalization
         }
     }
@@ -250,7 +258,10 @@ struct StudioCameraPlanEditorView: View {
                     Text(String(format: "%.1f×", segment.peakScale)).monospacedDigit()
                     Spacer(minLength: 2)
                     Text("拖动焦点")
-                    FocusPad { x, y in store.setSelectedFocus(x: x, y: y, at: playheadMs) }
+                    let point = segment.points.min { abs($0.tMs - playheadMs) < abs($1.tMs - playheadMs) }
+                    FocusPad(focus: CGPoint(x: point?.x ?? 0.5, y: point?.y ?? 0.5)) { x, y in
+                        store.setSelectedFocus(x: x, y: y, at: playheadMs)
+                    }
                         .frame(width: 78, height: 42).disabled(!enabled)
                 }
                 .font(.system(size: 10.5))
@@ -265,8 +276,8 @@ struct StudioCameraPlanEditorView: View {
     }
 
     private struct FocusPad: View {
+        let focus: CGPoint
         var onChange: (Double, Double) -> Void
-        @State private var focus = CGPoint(x: 0.5, y: 0.5)
         var body: some View {
             GeometryReader { geometry in
                 ZStack {
@@ -279,9 +290,9 @@ struct StudioCameraPlanEditorView: View {
                         .position(x: focus.x * geometry.size.width, y: focus.y * geometry.size.height)
                 }
                 .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                    focus = CGPoint(x: min(1, max(0, value.location.x / geometry.size.width)), y: min(1, max(0, value.location.y / geometry.size.height)))
-                    onChange(focus.x, focus.y)
+                .gesture(DragGesture(minimumDistance: 0).onEnded { value in
+                    guard geometry.size.width > 0, geometry.size.height > 0 else { return }
+                    onChange(min(1, max(0, value.location.x / geometry.size.width)), min(1, max(0, value.location.y / geometry.size.height)))
                 })
             }
             .accessibilityLabel("拖动运镜焦点")

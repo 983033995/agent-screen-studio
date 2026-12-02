@@ -42,12 +42,18 @@ export function compileExportTimeline(
 
 export function applyEditorCameraPlanOverride(plan: CameraPlan, savedPlan: unknown): CameraPlan {
   if (!savedPlan || typeof savedPlan !== "object") return plan;
-  const saved = savedPlan as { editorCameraPlanOverride?: unknown; zoomSegments?: unknown };
+  const saved = savedPlan as Partial<CameraPlan>;
   if (saved.editorCameraPlanOverride !== true) return plan;
-  if (!Array.isArray(saved.zoomSegments)) {
-    throw new ExportSessionError("INVALID_CAMERA_PLAN", "Edited camera plan has no zoomSegments array", "camera_plan.json.zoomSegments");
+  if (saved.schemaVersion !== 1 || saved.sessionId !== plan.sessionId || saved.durationMs !== plan.durationMs || !Array.isArray(saved.zoomSegments)) {
+    throw new ExportSessionError("INVALID_CAMERA_PLAN", "Edited camera plan does not match this session or its duration", "camera_plan.json");
   }
-  return { ...plan, zoomSegments: saved.zoomSegments as CameraPlan["zoomSegments"], editorCameraPlanOverride: true } as CameraPlan;
+  return { ...plan, zoomSegments: saved.zoomSegments, editorCameraPlanOverride: true };
+}
+
+export function restoreEditedCamera(sessionDir: string, plan: CameraPlan): CameraPlan {
+  const saved = path.join(sessionDir, "camera_plan.json");
+  if (!fs.existsSync(saved)) return plan;
+  return applyEditorCameraPlanOverride(plan, JSON.parse(fs.readFileSync(saved, "utf8")));
 }
 
 export interface ExportSessionOptions {
@@ -522,11 +528,7 @@ export async function exportSessionDirectory(
   let scene;
   try {
     plan = planCamera(manifest, events, options.plannerOptions, readPrivacyTrack(sessionDir, manifest, events));
-    const savedCameraPlanPath = path.join(sessionDir, "camera_plan.json");
-    if (fs.existsSync(savedCameraPlanPath)) {
-      const savedCameraPlan = JSON.parse(fs.readFileSync(savedCameraPlanPath, "utf8")) as unknown;
-      plan = applyEditorCameraPlanOverride(plan, savedCameraPlan);
-    }
+    plan = restoreEditedCamera(sessionDir, plan);
     if (shouldEncode) await verifyMaskMedia(ffprobeBin, mediaAbsPath, manifest, plan.masks);
     timeline = compileExportTimeline(manifest, plan, events, options.editOptions);
     const renderInput = { manifest, plan, timeline, config: options.renderConfig, inputPath: relInputPath, audioTrackIndices };
