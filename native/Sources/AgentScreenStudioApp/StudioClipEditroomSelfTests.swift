@@ -30,6 +30,7 @@ enum StudioClipEditroomSelfTests {
 
     static func runAllAsyncCases() -> [(String, () async throws -> Void)] {
         [
+            ("privacy_copy_rechecks_recorded_masks_and_never_falls_back_to_source", testPrivacyCopy),
             ("editroom_privacy_track_preview_save_and_rejection", testPrivacyProtection),
             ("editroom_store_undo_redo_and_coalescing", testStoreUndoRedoAndCoalescing),
             ("editroom_real_mov_composition_audio_sync_and_mp4_export", testRealCompositionAndExport),
@@ -315,6 +316,58 @@ enum StudioClipEditroomSelfTests {
         )
     }
 
+    private static func testPrivacyCopy() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("privacy-copy-test-\(UUID())")
+        let session = storeFixtureSession(in: dir)
+        try FileManager.default.createDirectory(at: session.rawVideoURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data("synthetic raw source".utf8).write(to: session.rawVideoURL)
+        let eventURL = dir.appendingPathComponent(session.manifest.eventsPath)
+        let marker = #"{"seq":3,"phase":"mask","geometryEpoch":1,"space":"window_norm","bbox":{"x":0.1,"y":0.2,"w":0.3,"h":0.4}}"#
+        try JSONEncoder().encode(session.manifest).write(to: dir.appendingPathComponent("manifest.json"))
+        try Data().write(to: eventURL)
+        func load() throws -> StudioSessionSummary {
+            guard let value = StudioSessionLoader.loadSingleSession(at: dir) else {
+                throw CaptureBridgeError.processFailed("Missing synthetic session")
+            }
+            return value
+        }
+        let copy = dir.deletingLastPathComponent().appendingPathComponent("privacy-copy-\(UUID()).mp4")
+        defer { try? FileManager.default.removeItem(at: copy) }
+        func expectCopyRefusal() async throws {
+            do {
+                try await StudioMovieExport.copyExistingEdit(in: dir, to: copy)
+            } catch is CaptureBridgeError {
+                try assertCondition(!FileManager.default.fileExists(atPath: copy.path), "Rejected copy created an output")
+                return
+            }
+            throw CaptureBridgeError.processFailed("Unverified media was copied as a finished movie")
+        }
+        let rawOnly = try load()
+        try assertCondition(rawOnly.preferredPlaybackURL == session.rawVideoURL && rawOnly.editedCopyURL == nil,
+                            "Raw playback is available, but it is never an edited copy")
+        try await expectCopyRefusal()
+        try Data(marker.utf8).write(to: eventURL)
+        try await expectCopyRefusal()
+        let stale = dir.appendingPathComponent("screen-edited.mp4")
+        try Data("synthetic previous edit".utf8).write(to: stale)
+        try await expectCopyRefusal()
+
+        // The panel can be open across a privacy edit: copy checks current files again.
+        try Data().write(to: eventURL)
+        let safe = try load()
+        try assertCondition(safe.editedCopyURL == stale, "Unprotected finished edit should be available")
+        try await StudioMovieExport.copyExistingEdit(in: dir, to: copy)
+        let copied = try Data(contentsOf: copy), expected = try Data(contentsOf: stale)
+        try assertCondition(copied == expected, "Copy must use the finished edit bytes")
+        try FileManager.default.removeItem(at: copy)
+        let trackURL = dir.appendingPathComponent(StudioPrivacyTrack.filename)
+        try Data("{broken".utf8).write(to: trackURL)
+        try assertCondition(safe.preferredPlaybackURL == nil && safe.editedCopyURL == nil,
+                            "New sidecar must invalidate even the original summary")
+        try await expectCopyRefusal()
+    }
+
     @MainActor
     private static func testPrivacyProtection() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("privacy-store-\(UUID())")
@@ -333,7 +386,33 @@ enum StudioClipEditroomSelfTests {
         try assertCondition(generator.terminationStatus == 0, "Synthetic privacy fixture failed")
         let eventURL = dir.appendingPathComponent(session.manifest.eventsPath)
         let marker = #"{"seq":3,"phase":"mask","geometryEpoch":1,"space":"window_norm","bbox":{"x":0.1,"y":0.2,"w":0.3,"h":0.4}}"#
+        try JSONEncoder().encode(session.manifest).write(to: dir.appendingPathComponent("manifest.json"))
+        try Data().write(to: eventURL)
+        func load() throws -> StudioSessionSummary {
+            guard let value = StudioSessionLoader.loadSingleSession(at: dir) else {
+                throw CaptureBridgeError.processFailed("Missing synthetic session")
+            }
+            return value
+        }
+        let rawOnly = try load()
+        let thumbs = StudioSessionThumbnailLoader()
+        // Exercise delivery and eviction of a decoded thumbnail without requiring a hardware decoder.
+        guard let bitmap = CGContext(data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 16,
+                                     space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { throw CaptureBridgeError.processFailed("Synthetic thumbnail context failed") }
+        bitmap.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        bitmap.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+        guard let redImage = bitmap.makeImage() else { throw CaptureBridgeError.processFailed("Synthetic thumbnail failed") }
+        thumbs.cacheThumbnail(redImage, for: rawOnly)
+        try assertCondition(thumbs.thumbnail(for: rawOnly) != nil, "Fixture must populate the raw thumbnail cache")
+
         try Data(marker.utf8).write(to: eventURL)
+        let masked = try load()
+        try assertCondition(masked.preferredPlaybackURL == nil && thumbs.thumbnail(for: masked) == nil,
+                            "Recording mask must hide even a previously cached raw thumbnail")
+        thumbs.ensureLoaded(for: [masked])
+        thumbs.cacheThumbnail(redImage, for: masked)
+        try assertCondition(thumbs.thumbnails.isEmpty, "Protected cache entry must be evicted")
         let store = StudioClipEditorStore()
         defer { store.teardown() }
         store.loadSession(session)
