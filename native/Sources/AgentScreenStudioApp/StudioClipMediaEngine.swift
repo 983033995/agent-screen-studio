@@ -252,7 +252,18 @@ enum StudioClipMediaLoader {
                 resolvedFps = 30.0
             }
 
-            let primaryAudioTracks = try await asset.loadTracks(withMediaType: .audio)
+            // During the second export pass, the visual source is the already-rendered
+            // camera/mask MP4 while audio must still come from the original, separately
+            // captured tracks. The manifest descriptors bind that override's track order.
+            let audioAsset = audioTracks != nil ? (audioBox?.asset ?? asset) : asset
+            var audioTimelineOrigin = videoAvailable.start
+            if audioTracks != nil, let audioBox {
+                guard let originalVideo = try await audioBox.asset.loadTracks(withMediaType: .video).first else {
+                    throw CaptureBridgeError.processFailed("原片缺少视频时间基准，无法对齐录音轨。")
+                }
+                audioTimelineOrigin = try await originalVideo.load(.timeRange).start
+            }
+            let primaryAudioTracks = try await audioAsset.loadTracks(withMediaType: .audio)
             try Task.checkCancellation()
             let mutedTrackIDs: Set<CMPersistentTrackID>
             if let audioTracks {
@@ -265,7 +276,7 @@ enum StudioClipMediaLoader {
             for candidate in primaryAudioTracks where !mutedTrackIDs.contains(candidate.trackID) {
                 let range = try await candidate.load(.timeRange)
                 if range.duration > .zero {
-                    sources.append((candidate, range, videoAvailable.start))
+                    sources.append((candidate, range, audioTimelineOrigin))
                 }
             }
             if sources.isEmpty, audioTracks == nil, let audioBox {

@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import AVFoundation
 import CoreGraphics
 import Foundation
 
@@ -22,7 +23,8 @@ enum CaptureBridge {
     static func checkPermissions() -> StudioPermissionStatus {
         StudioPermissionStatus(
             screenRecording: CGPreflightScreenCaptureAccess(),
-            accessibility: AXIsProcessTrusted()
+            accessibility: AXIsProcessTrusted(),
+            microphone: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         )
     }
 

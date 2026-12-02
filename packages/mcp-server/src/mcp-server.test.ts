@@ -118,6 +118,7 @@ if (cmd === "inspect-ax") {
 }
 
 if (cmd === "record") {
+  appendLog({ cmd: "record-start", args });
   const displayId = argVal("--display-id");
   const windowId = displayId === undefined ? Number(argVal("--window-id")) : 0;
   const outDir = argVal("--out");
@@ -484,6 +485,43 @@ test("MCP display mode lists displays, refuses input and exports the shared time
     assert.equal(reopened.editorCameraPlanOverride, true);
   } finally {
     await close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("MCP recording audio is opt-in and forwards an explicitly selected microphone", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-audio-input-"));
+  const logPath = path.join(dir, "capture.log");
+  const oldLog = process.env.FAKE_CAPTURE_LOG;
+  process.env.FAKE_CAPTURE_LOG = logPath;
+  const { client, close } = await connectTestClient({
+    agentCaptureBin: createFakeAgentCaptureScript(dir), sessionsRoot: path.join(dir, "sessions"), log: () => {},
+  });
+  const call = async (args: Record<string, unknown>) => {
+    const reply = await client.callTool({ name: "start_recording", arguments: args });
+    return parseToolText(reply as never);
+  };
+  try {
+    const defaultStart = await call({ windowId: 101 });
+    assert.ok(defaultStart.sessionId);
+    const optedInStart = await call({
+      windowId: 101, systemAudio: true, microphone: true, microphoneDeviceId: "device-test-123",
+    });
+    assert.ok(optedInStart.sessionId);
+    const starts = fs.readFileSync(logPath, "utf8").trim().split("\n").map((line) => JSON.parse(line))
+      .filter((entry: { cmd?: string }) => entry.cmd === "record-start") as Array<{ args: string[] }>;
+    assert.equal(starts.length, 2);
+    assert.ok(!starts[0].args.includes("--system-audio"));
+    assert.ok(!starts[0].args.includes("--microphone"));
+    assert.ok(starts[1].args.includes("--system-audio"));
+    assert.deepEqual(starts[1].args.slice(starts[1].args.indexOf("--microphone")), ["--microphone", "device-test-123"]);
+
+    assert.equal((await call({ windowId: 101, microphone: true })).code, "INVALID_ARGUMENT");
+    assert.equal((await call({ windowId: 101, microphoneDeviceId: "device-test-123" })).code, "INVALID_ARGUMENT");
+  } finally {
+    await close();
+    if (oldLog === undefined) delete process.env.FAKE_CAPTURE_LOG;
+    else process.env.FAKE_CAPTURE_LOG = oldLog;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

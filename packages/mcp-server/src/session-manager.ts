@@ -87,6 +87,9 @@ export interface StartRecordingInput {
   fps: number;
   allowInput: boolean;
   hideCursor: boolean;
+  systemAudio?: boolean;
+  microphone?: boolean;
+  microphoneDeviceId?: string;
 }
 
 export interface StartRecordingOutput {
@@ -528,6 +531,20 @@ export class SessionManager {
       });
     }
     if (displayMode && input.allowInput) throw this.unsupportedDisplayAction();
+    if (input.microphone && !input.microphoneDeviceId) {
+      throw new McpToolError({
+        code: "INVALID_ARGUMENT",
+        message: "microphoneDeviceId is required when microphone=true; choose an ID from list-microphones",
+        retryable: false,
+      });
+    }
+    if (!input.microphone && input.microphoneDeviceId) {
+      throw new McpToolError({
+        code: "INVALID_ARGUMENT",
+        message: "microphoneDeviceId requires microphone=true",
+        retryable: false,
+      });
+    }
     fs.mkdirSync(this.opts.sessionsRoot, { recursive: true });
     const { sessionId, sessionDir } = this.createExclusiveSessionDir();
 
@@ -542,6 +559,10 @@ export class SessionManager {
       "--hide-cursor",
       String(input.hideCursor),
     ];
+    if (input.systemAudio) args.push("--system-audio");
+    if (input.microphone && input.microphoneDeviceId) {
+      args.push("--microphone", input.microphoneDeviceId);
+    }
 
     let child: ChildProcessByStdio<Writable, Readable, Readable>;
     try {

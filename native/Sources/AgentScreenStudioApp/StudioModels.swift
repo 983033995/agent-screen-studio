@@ -5,6 +5,26 @@ import Foundation
 struct StudioPermissionStatus: Codable, Equatable, Sendable {
     let screenRecording: Bool
     let accessibility: Bool
+    let microphone: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case screenRecording
+        case accessibility
+        case microphone
+    }
+
+    init(screenRecording: Bool, accessibility: Bool, microphone: Bool = false) {
+        self.screenRecording = screenRecording
+        self.accessibility = accessibility
+        self.microphone = microphone
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        screenRecording = try values.decode(Bool.self, forKey: .screenRecording)
+        accessibility = try values.decode(Bool.self, forKey: .accessibility)
+        microphone = try values.decodeIfPresent(Bool.self, forKey: .microphone) ?? false
+    }
 }
 
 struct StudioRectBox: Codable, Equatable, Sendable {

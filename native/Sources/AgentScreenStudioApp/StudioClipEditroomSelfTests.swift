@@ -35,6 +35,7 @@ enum StudioClipEditroomSelfTests {
             ("editroom_store_undo_redo_and_coalescing", testStoreUndoRedoAndCoalescing),
             ("editroom_real_mov_composition_audio_sync_and_mp4_export", testRealCompositionAndExport),
             ("editroom_named_audio_lanes_and_mutes", testNamedAudioLanes),
+            ("editroom_production_cross_dissolve_keeps_named_audio_sources", testProductionCrossDissolveKeepsNamedAudioSources),
             ("editroom_video_only_mov_export_succeeds_without_audio", testVideoOnlyMovExport),
             ("editroom_store_preview_persistence_export_consistency", testStoreRealPreviewPersistenceAndExport),
         ]
@@ -477,6 +478,162 @@ enum StudioClipEditroomSelfTests {
                 "Both sides of a cross dissolve must use only the retained sources")
             try assertCondition((composed.audioMix?.inputParameters.count ?? 0) == lanes.count,
                 "Every retained lane needs the transition ramps")
+        }
+    }
+
+    private static func testProductionCrossDissolveKeepsNamedAudioSources() async throws {
+        let fm = FileManager.default
+        let paths = RuntimePathResolver.resolve()
+        guard let nodeURL = paths.nodeURL, let exportScriptURL = paths.exportScriptURL,
+              let ffmpegURL = paths.ffmpegURL else {
+            throw CaptureBridgeError.processFailed("Node.js, FFmpeg, and the built export pipeline are required for the dual-audio production fixture")
+        }
+        let ffprobeURL = ffmpegURL.deletingLastPathComponent().appendingPathComponent("ffprobe")
+        guard fm.isExecutableFile(atPath: ffprobeURL.path) else {
+            throw CaptureBridgeError.processFailed("ffprobe is required to inspect production export audio stream names")
+        }
+
+        let dir = fm.temporaryDirectory.appendingPathComponent("editroom-production-audio-\(UUID().uuidString)", isDirectory: true)
+        let mediaDir = dir.appendingPathComponent("media", isDirectory: true)
+        try fm.createDirectory(at: mediaDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        let sourceURL = mediaDir.appendingPathComponent("dual.mov")
+        let fixture = Process()
+        fixture.executableURL = ffmpegURL
+        fixture.arguments = [
+            "-v", "error", "-f", "lavfi", "-i", "color=size=64x64:rate=30:duration=3",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3",
+            "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=3",
+            "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "libx264", "-c:a", "aac", sourceURL.path,
+        ]
+        try fixture.run()
+        fixture.waitUntilExit()
+        try assertCondition(fixture.terminationStatus == 0, "FFmpeg could not create the dual-tone production source")
+
+        let descriptors = [StudioAudioTrack(source: .system, index: 0), StudioAudioTrack(source: .microphone, index: 1)]
+        var manifest = StudioSessionManifest(
+            schemaVersion: 1,
+            sessionId: "sess_production_audio_test",
+            createdAt: "2026-12-02T00:00:00Z",
+            durationMs: 3000,
+            durationUs: 3_000_000,
+            fps: 30,
+            sourceWidth: 64,
+            sourceHeight: 64,
+            scaleFactor: 1,
+            window: StudioWindowInfo(
+                windowId: 1,
+                pid: 1,
+                appName: "TestApp",
+                bundleId: "com.test.app",
+                title: "Dual audio test",
+                bounds: StudioRectBox(x: 0, y: 0, w: 64, h: 64),
+                isOnScreen: true,
+                layer: 0
+            ),
+            showsCursor: false,
+            mediaPath: "media/dual.mov",
+            eventsPath: "events.jsonl",
+            geometryEpochs: nil,
+            captureMode: "window",
+            display: nil,
+            excludedBundleIds: nil
+        )
+        manifest.audioTracks = descriptors
+        try JSONEncoder().encode(manifest).write(to: dir.appendingPathComponent("manifest.json"))
+        try Data().write(to: dir.appendingPathComponent("events.jsonl"))
+
+        var draft = StudioClipDraft(durationMs: 3000)
+        try draft.split(at: 1500)
+        try draft.setTransitionOut(StudioClipTransition(kind: .crossDissolve, durationMs: 200), forClipAt: 0)
+        try assertCondition(draft.hasVideoCompositionEffects, "Fixture must select the native two-stage production render")
+
+        let expectedHandlers: [[String]] = [["system", "microphone"], ["microphone"], ["system"], []]
+        let expectedSources: [Set<StudioAudioSource>] = [[], [.system], [.microphone], [.system, .microphone]]
+        for (muted, handlers) in zip(expectedSources, expectedHandlers) {
+            var options = StudioExportOptions()
+            options.resolution = .hd720p
+            options.fps = 30
+            options.mutedAudioSources = muted
+            let response = try await StudioMovieExport.render(
+                nodeURL: nodeURL,
+                exportScriptURL: exportScriptURL,
+                ffmpegURL: ffmpegURL,
+                sessionDir: dir,
+                options: options,
+                draft: draft
+            )
+            guard let outputPath = response.encodedVideoPath else {
+                throw CaptureBridgeError.processFailed("Production render did not return the final MP4 path")
+            }
+            let outputURL = URL(fileURLWithPath: outputPath)
+            let probe = try runMediaTool(ffprobeURL, arguments: [
+                "-v", "error", "-show_entries", "stream=codec_type:stream_tags=handler_name,title",
+                "-of", "json", outputURL.path,
+            ])
+            guard let json = try JSONSerialization.jsonObject(with: probe) as? [String: Any],
+                  let streams = json["streams"] as? [[String: Any]] else {
+                throw CaptureBridgeError.processFailed("ffprobe returned invalid stream metadata for production output")
+            }
+            let audio = streams.filter { ($0["codec_type"] as? String) == "audio" }
+            let actualHandlers = audio.compactMap { stream -> String? in
+                let tags = stream["tags"] as? [String: String]
+                return tags?["handler_name"] ?? tags?["title"]
+            }
+            try assertCondition(actualHandlers == handlers,
+                "Final production MP4 must preserve the selected named audio sources; expected \(handlers), got \(actualHandlers)")
+
+            for (index, handler) in handlers.enumerated() {
+                let expectedFrequency = handler == "system" ? 440.0 : 880.0
+                let decoded = try runMediaTool(ffmpegURL, arguments: [
+                    "-v", "error", "-ss", "1.27", "-i", outputURL.path,
+                    "-map", "0:a:\(index)", "-t", "0.30", "-vn", "-ac", "1", "-ar", "48000",
+                    "-f", "s16le", "-acodec", "pcm_s16le", "-",
+                ])
+                let powers = tonePowers(pcm16le: decoded, frequencies: [440, 880])
+                let wantedIndex = expectedFrequency == 440 ? 0 : 1
+                let otherIndex = 1 - wantedIndex
+                try assertCondition(powers[wantedIndex] > max(1e-9, powers[otherIndex] * 8),
+                    "Final \(handler) track must decode its own \(Int(expectedFrequency))Hz tone, got power \(powers)")
+            }
+        }
+    }
+
+    private static func runMediaTool(_ executable: URL, arguments: [String]) throws -> Data {
+        let process = Process()
+        let stdout = Pipe()
+        let stderr = Pipe()
+        process.executableURL = executable
+        process.arguments = arguments
+        process.standardOutput = stdout
+        process.standardError = stderr
+        try process.run()
+        let output = stdout.fileHandleForReading.readDataToEndOfFile()
+        let errors = stderr.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw CaptureBridgeError.processFailed("\(executable.lastPathComponent) failed: \(String(decoding: errors, as: UTF8.self))")
+        }
+        return output
+    }
+
+    private static func tonePowers(pcm16le: Data, frequencies: [Double]) -> [Double] {
+        let sampleCount = pcm16le.count / MemoryLayout<Int16>.size
+        guard sampleCount > 0 else { return frequencies.map { _ in 0 } }
+        return pcm16le.withUnsafeBytes { raw in
+            frequencies.map { frequency in
+                let coefficient = 2 * cos(2 * Double.pi * frequency / 48_000)
+                var previous = 0.0
+                var previous2 = 0.0
+                for index in 0..<sampleCount {
+                    let sample = Double(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: index * 2, as: Int16.self))) / 32768
+                    let current = sample + coefficient * previous - previous2
+                    previous2 = previous
+                    previous = current
+                }
+                return max(0, previous * previous + previous2 * previous2 - coefficient * previous * previous2)
+            }
         }
     }
 

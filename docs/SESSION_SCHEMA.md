@@ -86,6 +86,7 @@
   - 默认录制显示器上所有可见窗口，包括 Agent Screen Studio。`--exclude-bundle-id` 可重复指定，仅排除显式匹配的应用；
   - `--max-pixel-width` 默认 `3840`，在 5K/6K 等高分屏上等比约束捕获分辨率以防 H.264 `HighAutoLevel` 超限。
   - 窗口、显示器和选区录制的两路声音均默认关闭。用 `--system-audio` 和 `--microphone <id>` 独立启用；不会自动改用默认设备。系统声音按 ScreenCaptureKit 目标过滤，选区只限制画面范围，不能按像素区域分离系统声音。
+  - MCP `start_recording` 的 `systemAudio`、`microphone` 也默认 `false`；显式传 `microphone: true` 时必须同时传 `microphoneDeviceId`，不会自动选默认输入设备。`check_permissions` 只报告麦克风授权状态，不请求授权。
   - `export-session --mute-audio system|microphone` 可重复使用；MCP `stop_and_plan` 对应 `outputs.mutedAudioSources`。导出仅映射未静音的命名音轨。
 
 `record` 模式禁止在 stdout 输出多行 pretty JSON；每条消息必须为紧凑单行 JSON + `\n` 并立即刷新缓冲区。

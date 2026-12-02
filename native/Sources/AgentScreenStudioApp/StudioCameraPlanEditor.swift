@@ -40,17 +40,21 @@ final class StudioCameraPlanEditorStore: ObservableObject {
 
     func add(at requestedMs: Int) {
         guard durationMs >= 100 else { return }
+        guard !isRequestedInsideShortGap(requestedMs) else { return }
         let gaps = availableGaps()
         guard let gap = gaps.first(where: { requestedMs >= $0.lowerBound && requestedMs <= $0.upperBound })
-                ?? gaps.first(where: { $0.count >= 100 }) else { return }
+                ?? gaps.first(where: { $0.upperBound - $0.lowerBound >= 100 }) else { return }
         let start = min(max(gap.lowerBound, requestedMs - 300), gap.upperBound - 100)
         let end = min(gap.upperBound, max(start + 100, requestedMs + 500))
         guard end > start else { return }
         let id = "manual-\(UUID().uuidString.lowercased())"
         let x = 0.5, y = 0.5
+        let span = end - start
         let points = [
             StudioZoomPoint(tMs: start, x: x, y: y, scale: 1.0, easing: "easeInOutCubic"),
-            StudioZoomPoint(tMs: end, x: x, y: y, scale: 1.8, easing: "easeInOutCubic"),
+            StudioZoomPoint(tMs: start + span / 4, x: x, y: y, scale: 1.8, easing: "easeInOutCubic"),
+            StudioZoomPoint(tMs: start + span * 3 / 4, x: x, y: y, scale: 1.8, easing: "easeInOutCubic"),
+            StudioZoomPoint(tMs: end, x: x, y: y, scale: 1.0, easing: "easeInOutCubic"),
         ]
         mutate { $0.append(StudioZoomSegment(id: id, startMs: start, endMs: end, reason: "手动运镜", points: points)) }
         selectedID = id
@@ -83,24 +87,43 @@ final class StudioCameraPlanEditorStore: ObservableObject {
     } }
 
     func changeScale(by delta: Double) { updateSelected { seg in
-        let points = seg.points.map { StudioZoomPoint(tMs: $0.tMs, x: $0.x, y: $0.y, scale: min(4, max(1, $0.scale + delta)), easing: $0.easing, interpolation: $0.interpolation) }
+        guard !seg.points.isEmpty else { return seg }
+        let lastIndex = seg.points.index(before: seg.points.endIndex)
+        let points = seg.points.enumerated().map { index, point in
+            let keepsOneToOneAnchor = (index == seg.points.startIndex || index == lastIndex) && abs(point.scale - 1) < 0.000_001
+            let scale = keepsOneToOneAnchor ? 1 : min(4, max(1, point.scale + delta))
+            return StudioZoomPoint(tMs: point.tMs, x: point.x, y: point.y, scale: scale, easing: point.easing, interpolation: point.interpolation)
+        }
         return replacing(seg, points: points)
     } }
 
     func setSelectedFocus(x: Double, y: Double, at playheadMs: Int) {
         updateSelected { seg in
             guard !seg.points.isEmpty else { return seg }
-            let idx = seg.points.indices.min(by: { abs(seg.points[$0].tMs - playheadMs) < abs(seg.points[$1].tMs - playheadMs) }) ?? 0
-            var points = seg.points
-            let old = points[idx]
-            points[idx] = StudioZoomPoint(tMs: old.tMs, x: x, y: y, scale: old.scale, easing: old.easing, interpolation: old.interpolation)
+            let old = Self.sample(seg, at: playheadMs)
+            let minX = seg.points.map(\.x).min() ?? old.x
+            let maxX = seg.points.map(\.x).max() ?? old.x
+            let minY = seg.points.map(\.y).min() ?? old.y
+            let maxY = seg.points.map(\.y).max() ?? old.y
+            let targetX = min(1, max(0, x))
+            let targetY = min(1, max(0, y))
+            let dx = min(max(targetX - old.x, -minX), 1 - maxX)
+            let dy = min(max(targetY - old.y, -minY), 1 - maxY)
+            let points = seg.points.map { point in
+                StudioZoomPoint(tMs: point.tMs, x: point.x + dx, y: point.y + dy,
+                                scale: point.scale, easing: point.easing, interpolation: point.interpolation)
+            }
             return replacing(seg, points: points)
         }
     }
 
     func cameraSample(at sourceMs: Int) -> StudioCameraSample {
         guard let seg = segments.first(where: { sourceMs >= $0.startMs && sourceMs < $0.endMs }), !seg.points.isEmpty else { return StudioCameraSample() }
-        let points = seg.points.sorted { $0.tMs < $1.tMs }
+        return Self.sample(seg, at: sourceMs)
+    }
+
+    private static func sample(_ segment: StudioZoomSegment, at sourceMs: Int) -> StudioCameraSample {
+        let points = segment.points.sorted { $0.tMs < $1.tMs }
         guard let first = points.first else { return StudioCameraSample() }
         if sourceMs <= first.tMs { return StudioCameraSample(x: first.x, y: first.y, scale: first.scale) }
         for pair in zip(points, points.dropFirst()) where sourceMs < pair.1.tMs {
@@ -220,6 +243,18 @@ final class StudioCameraPlanEditorStore: ObservableObject {
         }
         if durationMs - cursor >= 100 { result.append(cursor...durationMs) }
         return result
+    }
+
+    private func isRequestedInsideShortGap(_ requestedMs: Int) -> Bool {
+        var cursor = 0
+        for segment in segments.sorted(by: { $0.startMs < $1.startMs }) {
+            let gap = segment.startMs - cursor
+            if requestedMs >= cursor && requestedMs <= segment.startMs {
+                return gap < 100
+            }
+            cursor = max(cursor, segment.endMs)
+        }
+        return requestedMs >= cursor && requestedMs <= durationMs && durationMs - cursor < 100
     }
 }
 

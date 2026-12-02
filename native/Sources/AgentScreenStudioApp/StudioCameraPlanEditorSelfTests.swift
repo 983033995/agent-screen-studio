@@ -7,6 +7,10 @@ enum StudioCameraPlanEditorSelfTests {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
+        try testManualZoomShapeAndScaleAnchors(sessionDir: dir)
+        try testFocusMovePreservesHoldAndFollow(sessionDir: dir)
+        try testShortGapDoesNotAddOverlappingMove(sessionDir: dir)
+
         let plan: [String: Any] = [
             "schemaVersion": 1,
             "sessionId": "camera-editor-test",
@@ -73,6 +77,85 @@ enum StudioCameraPlanEditorSelfTests {
               reopened.cameraSample(at: 800).x > 0.2,
               reopened.cameraSample(at: 800).scale > 1 else {
             throw CaptureBridgeError.processFailed("Reopened camera edits do not produce the saved preview transform")
+        }
+    }
+
+    @MainActor
+    private static func testManualZoomShapeAndScaleAnchors(sessionDir: URL) throws {
+        let store = StudioCameraPlanEditorStore(sessionDir: sessionDir, durationMs: 1000, segments: [])
+        store.add(at: 500)
+        guard let segment = store.selectedSegment, segment.points.count == 4,
+              let first = segment.points.first, let push = segment.points.dropFirst().first,
+              let hold = segment.points.dropFirst(2).first, let last = segment.points.last,
+              first.scale == 1, push.scale == 1.8, hold.scale == 1.8, last.scale == 1,
+              segment.points.map(\.tMs) == [segment.startMs, segment.startMs + 200, segment.endMs - 200, segment.endMs],
+              store.cameraSample(at: segment.startMs + 400).scale == 1.8 else {
+            throw CaptureBridgeError.processFailed("New manual camera move must push in, hold, then return to its 1× end anchor")
+        }
+
+        store.changeScale(by: -0.1)
+        store.changeScale(by: -0.1)
+        store.changeScale(by: -0.1)
+        store.changeScale(by: -0.1)
+        store.changeScale(by: -0.1)
+        store.changeScale(by: -0.1)
+        store.changeScale(by: -0.1)
+        store.changeScale(by: -0.1)
+        guard let reduced = store.selectedSegment,
+              reduced.points.first?.scale == 1, reduced.points.last?.scale == 1,
+              reduced.points.dropFirst().dropLast().allSatisfy({ $0.scale == 1 }) else {
+            throw CaptureBridgeError.processFailed("Reducing a manual camera move to 1× must retain its first and last anchors")
+        }
+        store.changeScale(by: 0.1)
+        guard let raised = store.selectedSegment,
+              raised.points.first?.scale == 1, raised.points.last?.scale == 1,
+              raised.points.dropFirst().dropLast().allSatisfy({ $0.scale > 1 }) else {
+            throw CaptureBridgeError.processFailed("A flattened 1× manual camera move must still be able to zoom in again")
+        }
+    }
+
+    @MainActor
+    private static func testFocusMovePreservesHoldAndFollow(sessionDir: URL) throws {
+        let selected = StudioZoomSegment(id: "selected", startMs: 100, endMs: 900, reason: "manual", points: [
+            StudioZoomPoint(tMs: 100, x: 0.2, y: 0.3, scale: 1, easing: "linear"),
+            StudioZoomPoint(tMs: 300, x: 0.4, y: 0.5, scale: 2, easing: "linear"),
+            StudioZoomPoint(tMs: 600, x: 0.4, y: 0.5, scale: 2, easing: "linear"),
+            StudioZoomPoint(tMs: 900, x: 0.7, y: 0.8, scale: 1, easing: "linear"),
+        ])
+        let neighbor = StudioZoomSegment(id: "neighbor", startMs: 1000, endMs: 1200, reason: "automatic", points: [
+            StudioZoomPoint(tMs: 1000, x: 0.8, y: 0.2, scale: 1, easing: "easeInOutCubic"),
+            StudioZoomPoint(tMs: 1200, x: 0.9, y: 0.25, scale: 1.7, easing: "easeInOutCubic"),
+        ])
+        let store = StudioCameraPlanEditorStore(sessionDir: sessionDir, durationMs: 2000, segments: [selected, neighbor])
+        store.select("selected")
+        store.setSelectedFocus(x: 0.6, y: 0.7, at: 500)
+
+        guard let changed = store.selectedSegment,
+              abs(store.cameraSample(at: 500).x - 0.6) < 0.000_001,
+              abs(store.cameraSample(at: 500).y - 0.7) < 0.000_001,
+              changed.points[1].x == changed.points[2].x,
+              changed.points[1].y == changed.points[2].y,
+              abs((changed.points[3].x - changed.points[2].x) - (selected.points[3].x - selected.points[2].x)) < 0.000_001,
+              abs((changed.points[3].y - changed.points[2].y) - (selected.points[3].y - selected.points[2].y)) < 0.000_001,
+              store.segments.first(where: { $0.id == "neighbor" }) == neighbor else {
+            throw CaptureBridgeError.processFailed("Moving a camera focus must preserve its hold and follow path without changing neighboring moves")
+        }
+    }
+
+    @MainActor
+    private static func testShortGapDoesNotAddOverlappingMove(sessionDir: URL) throws {
+        let left = StudioZoomSegment(id: "left", startMs: 100, endMs: 200, reason: "automatic", points: [
+            StudioZoomPoint(tMs: 100, x: 0.3, y: 0.5, scale: 1, easing: "linear"),
+            StudioZoomPoint(tMs: 200, x: 0.3, y: 0.5, scale: 1.5, easing: "linear"),
+        ])
+        let right = StudioZoomSegment(id: "right", startMs: 250, endMs: 800, reason: "automatic", points: [
+            StudioZoomPoint(tMs: 250, x: 0.7, y: 0.5, scale: 1, easing: "linear"),
+            StudioZoomPoint(tMs: 800, x: 0.7, y: 0.5, scale: 1.5, easing: "linear"),
+        ])
+        let store = StudioCameraPlanEditorStore(sessionDir: sessionDir, durationMs: 1000, segments: [left, right])
+        store.add(at: 225)
+        guard store.segments == [left, right], !store.canUndo else {
+            throw CaptureBridgeError.processFailed("Adding a move inside a gap shorter than 100 ms must not create an overlapping camera segment")
         }
     }
 
