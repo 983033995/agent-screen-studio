@@ -62,13 +62,14 @@ final class StudioSessionThumbnailLoader: ObservableObject {
                 let cgImage = await Self.generateThumbnail(url: url, durationMs: durationMs)
                 guard let self, !Task.isCancelled else { return }
                 self.inFlightTasks.removeValue(forKey: sessionId)
-                guard !session.blocksUnverifiedPlayback, let cgImage else { return }
-                self.thumbnails[sessionId] = NSImage(
-                    cgImage: cgImage,
-                    size: NSSize(width: cgImage.width, height: cgImage.height)
-                )
+                if let cgImage { self.cacheThumbnail(cgImage, for: session) }
             }
         }
+    }
+
+    func cacheThumbnail(_ image: CGImage, for session: StudioSessionSummary) {
+        guard !session.blocksUnverifiedPlayback else { return }
+        thumbnails[session.id] = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
     }
 
     private final class CancellableThumbnailGeneratorBox: @unchecked Sendable {
