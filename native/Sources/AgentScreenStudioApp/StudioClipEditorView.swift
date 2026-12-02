@@ -6,6 +6,7 @@ import SwiftUI
 private final class ClipEditorPopoverState: ObservableObject {
     @Published var showMoreToolsPopover = false
     @Published var showSpeedPopover = false
+    @Published var showPrivacy = false
     @Published var showColorPopover = false
     @Published var showTransitionPopover = false
 }
@@ -78,7 +79,7 @@ struct StudioClipEditorView: View {
                 StudioClipTimelineView(
                     store: store,
                     zoomSegments: zoomSegments,
-                    rawVideoURL: session.rawVideoURL,
+                    rawVideoURL: store.permitsRawFrames && store.session?.id == session.id ? session.rawVideoURL : nil,
                     onSelectZoomSegment: { seg in
                         onActiveZoomSegmentChanged?(seg)
                     }
@@ -94,6 +95,14 @@ struct StudioClipEditorView: View {
 
             if store.showUnsavedCloseAlert {
                 unsavedDraftModalOverlay
+            }
+        }
+        .sheet(isPresented: $popoverState.showPrivacy) {
+            if let track = store.privacyTrack {
+                StudioPrivacyTrackEditor(track: track, duration: Int(session.manifest.durationMs)) { updated in
+                    try store.savePrivacy(updated, replacing: track)
+                    onSave()
+                }
             }
         }
         .task(id: sessionTaskKey) {
@@ -145,6 +154,8 @@ struct StudioClipEditorView: View {
 
             Spacer()
 
+            Button { popoverState.showPrivacy = true } label: { Label("脱敏轨", systemImage: "eye.slash") }
+                .disabled(!store.canEditDraft || store.privacyTrack == nil)
             Picker(
                 "预览模式",
                 selection: Binding(
@@ -175,7 +186,7 @@ struct StudioClipEditorView: View {
                 }
             }
             .buttonStyle(StudioPrimaryActionButtonStyle(tone: .secondaryDark, compact: true))
-            .disabled(!store.canEditDraft || store.loadedMedia == nil || store.mediaError != nil)
+            .disabled(!store.canEditDraft || store.loadedMedia == nil || store.privacyReadError != nil || store.privacyProblem != nil)
             .help("按当前预览的序列、倍速、调色、转场与对齐音轨直接导出 MP4")
             .accessibilityLabel("导出剪辑成片 MP4")
 
@@ -224,9 +235,11 @@ struct StudioClipEditorView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(StudioStageColors.videoCanvas)
 
-            VideoPlayer(player: store.player)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .opacity(store.mediaError == nil ? 1 : 0.18)
+            if store.permitsRawFrames, store.session?.id == session.id {
+                VideoPlayer(player: store.player)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .opacity(store.mediaError == nil ? 1 : 0.18)
+            }
 
             if store.previewStitched, let activeClip = store.activeTargetClip,
                (activeClip.hasSpeedChange || !activeClip.colorGrade.isIdentity) {
@@ -1102,7 +1115,7 @@ struct StudioClipEditorView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(!store.canEditDraft || store.loadedMedia == nil || store.mediaError != nil)
+                .disabled(!store.canEditDraft || store.loadedMedia == nil || store.privacyReadError != nil || store.privacyProblem != nil)
 
                 Button("还原全部原片") {
                     store.resetToFullSource()

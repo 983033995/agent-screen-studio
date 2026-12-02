@@ -50,6 +50,13 @@ enum StudioMovieExport {
         return response
     }
 
+    static func copyExistingEdit(in sessionDir: URL, to destination: URL) async throws {
+        guard let source = StudioSessionLoader.loadSingleSession(at: sessionDir)?.editedCopyURL else {
+            throw CaptureBridgeError.processFailed("成片缺失或脱敏状态无法确认，请从剪辑器重新导出。")
+        }
+        try await copyMovie(source, to: destination, sessionDir: sessionDir)
+    }
+
     static func copyMovie(_ source: URL, to destination: URL, sessionDir: URL) async throws {
         let dir = sessionDir.resolvingSymlinksInPath().standardizedFileURL.path + "/"
         let dest = destination.resolvingSymlinksInPath().standardizedFileURL

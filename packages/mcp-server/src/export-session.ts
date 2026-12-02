@@ -3,8 +3,9 @@ import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { CAMERA_STYLE_PRESETS, compileTimeline, planCamera, PlannerError, type PlannerOptions } from "@agent-screen-studio/planner";
+import { CAMERA_STYLE_PRESETS, compileTimeline, planCamera, parsePrivacyTrack, PlannerError, type PlannerOptions } from "@agent-screen-studio/planner";
 import type {
   AutoEditOptions,
   CameraPlan,
@@ -12,6 +13,7 @@ import type {
   ClickEffectStyle,
   ClipLook,
   FocusEvent,
+  MaskRegion,
   RenderConfig,
   SessionManifest,
   TimelineProjectV1,
@@ -85,9 +87,42 @@ export class ExportSessionError extends Error {
   }
 }
 
+export const PRIVACY_TRACK_FILE = "privacy-track.json";
+
+export function readPrivacyTrack(dir: string, manifest: SessionManifest, events: FocusEvent[]): MaskRegion[] | undefined {
+  let raw: string;
+  try { raw = fs.readFileSync(path.join(dir, PRIVACY_TRACK_FILE), "utf8"); }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT" && !fs.lstatSync(path.join(dir, PRIVACY_TRACK_FILE), { throwIfNoEntry: false })) return undefined;
+    throw err;
+  }
+  return parsePrivacyTrack(raw, manifest, events);
+}
+/** drawbox uses source pixels: reject an unverified mapping before any output is replaced. */
+export async function verifyMaskMedia(ffprobe: string, mediaPath: string, manifest: SessionManifest, masks: MaskRegion[]) {
+  if (!masks.length) return;
+  const first = masks[0];
+  try {
+    const { stdout } = await promisify(execFile)(ffprobe, ["-v", "error", "-select_streams", "v",
+      "-show_entries", "stream=width,height,start_time,duration,sample_aspect_ratio:stream_side_data", "-of", "json", mediaPath],
+      { timeout: 15_000, maxBuffer: 65536 });
+    const videos = JSON.parse(stdout).streams;
+    const video = videos?.[0];
+    if (videos?.length !== 1 || video?.width !== manifest.sourceWidth || video.height !== manifest.sourceHeight ||
+        Number(video.start_time) !== 0 || !(Number(video.duration) > 0 && Number(video.duration) * 1000 <= manifest.durationMs + 0.001) || (video.sample_aspect_ratio && !["1:1","N/A"].includes(video.sample_aspect_ratio)) ||
+        video.side_data_list?.some((entry: { side_data_type?: string }) => entry.side_data_type === "Display Matrix")) {
+      throw new Error("视频轨数、尺寸、方向、像素比例、起点或时长与录制信息不符");
+    }
+  } catch (error) {
+    throw new PlannerError("UNVERIFIED_MASK_AFTER_GEOMETRY_CHANGE",
+      `遮罩 ${first.id}（${first.startMs}–${first.endMs} ms）：${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 const RESERVED_FILES = new Set([
   "manifest.json",
   "events.jsonl",
+  PRIVACY_TRACK_FILE,
   "camera_plan.json",
   "edit-draft.json",
   TIMELINE_PROJECT_FILE,
@@ -155,7 +190,7 @@ function writeFileAtomic(targetPath: string, content: string): void {
 
 function readEventsJsonl(eventsPath: string): FocusEvent[] {
   if (!fs.existsSync(eventsPath)) {
-    return [];
+    throw new ExportSessionError("INVALID_SESSION_EVENTS", "找不到录制事件文件，无法验证脱敏轨");
   }
   const raw = fs.readFileSync(eventsPath, "utf8");
   const lines = raw.split(/\r?\n/);
@@ -453,7 +488,8 @@ export async function exportSessionDirectory(
   let recipe;
   let scene;
   try {
-    plan = planCamera(manifest, events, options.plannerOptions);
+    plan = planCamera(manifest, events, options.plannerOptions, readPrivacyTrack(sessionDir, manifest, events));
+    if (shouldEncode) await verifyMaskMedia(ffprobeBin, mediaAbsPath, manifest, plan.masks);
     timeline = compileExportTimeline(manifest, plan, events, options.editOptions);
     const renderInput = { manifest, plan, timeline, config: options.renderConfig, inputPath: relInputPath, includeAudio };
     recipe = buildFFmpegRecipe({ ...renderInput, outputPath: relOutputPath });

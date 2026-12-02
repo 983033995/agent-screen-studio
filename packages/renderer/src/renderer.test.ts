@@ -100,7 +100,7 @@ test("buildFFmpegRecipe generates drawbox, zoompan, pad and safe args array", ()
   assert.equal(recipe.schemaVersion, 1);
   assert.equal(recipe.expectedFrameCount, 60);
   assert.equal(recipe.outputPath, "screen-edited.mp4");
-  assert.ok(recipe.filterGraph.includes("setpts=PTS-STARTPTS,fps=30"));
+  assert.match(recipe.filterGraph, /setpts=PTS-STARTPTS,drawbox=.*?,fps=30,zoompan=/);
   assert.ok(recipe.filterGraph.includes("drawbox=x=64:y=36:w=160:h=36:color=#1c1c1e:t=fill:enable='between(t,0.000,2.000)'"));
   assert.ok(recipe.filterGraph.includes("zoompan=z='"));
   assert.ok(recipe.filterGraph.includes(":d=1:s=640x360:fps=30"));

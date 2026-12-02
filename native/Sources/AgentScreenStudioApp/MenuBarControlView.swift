@@ -470,11 +470,11 @@ struct MenuBarControlView: View {
     private func latestSessionRow(_ latest: StudioSessionSummary) -> some View {
         HStack(spacing: 10) {
             StudioSurfaceThumbnailView(
-                url: latest.preferredPlaybackURL ?? latest.rawVideoURL,
+                url: latest.preferredPlaybackURL,
                 width: 52,
                 height: 32,
                 cornerRadius: 6
-            )
+            ).id(latest.preferredPlaybackURL)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("最近会话")

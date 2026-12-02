@@ -5,6 +5,45 @@ import SwiftUI
 @MainActor
 final class StudioClipEditorStore: ObservableObject {
     let player = AVPlayer()
+    @Published private(set) var privacyTrack: StudioPrivacyTrack?
+    @Published private(set) var privacyProblem: String?
+    @Published private(set) var privacyReadError: String?
+    var permitsRawFrames: Bool { privacyTrack?.masks.isEmpty == true && privacyReadError == nil && privacyProblem == nil }
+
+    func reloadPrivacy() {
+        guard let session else { return }
+        previewTask?.cancel()
+        previewEpoch &+= 1
+        teardownCurrentPlayerItem()
+        privacyTrack = nil
+        privacyProblem = nil
+        privacyReadError = nil
+        do {
+            let events = try StudioPrivacyTrack.events(session)
+            let track = try StudioPrivacyTrack.load(session, events: events)
+            privacyTrack = track
+            do { try track.validate(in: session, events: events) }
+            catch { privacyProblem = error.localizedDescription }
+        } catch { privacyReadError = "无法读取脱敏轨：\(error.localizedDescription)" }
+        if loadedMedia != nil { rebuildActivePlayerItem(preservePosition: true) }
+    }
+
+    func savePrivacy(_ candidate: StudioPrivacyTrack, replacing original: StudioPrivacyTrack) throws {
+        guard canEditDraft, let session else { throw CaptureBridgeError.processFailed("会话不可编辑。") }
+        let events = try StudioPrivacyTrack.events(session)
+        guard try StudioPrivacyTrack.load(session, events: events) == original else {
+            reloadPrivacy()
+            throw CaptureBridgeError.processFailed("脱敏轨已变化，请重新打开后编辑。")
+        }
+        try candidate.validate(in: session, events: events)
+        let url = session.sessionDir.appendingPathComponent(StudioPrivacyTrack.filename)
+        guard ![session.manifest.mediaPath, session.manifest.eventsPath].contains(where: {
+            session.sessionDir.appendingPathComponent($0).resolvingSymlinksInPath().standardizedFileURL == url.resolvingSymlinksInPath().standardizedFileURL
+        }) else { throw CaptureBridgeError.processFailed("脱敏轨与录制源路径冲突。") }
+        try JSONEncoder().encode(candidate).write(to: url, options: .atomic)
+        lastExportedURL = nil
+        reloadPrivacy()
+    }
 
     @Published private(set) var session: StudioSessionSummary?
     @Published private(set) var draft: StudioClipDraft
@@ -206,6 +245,7 @@ final class StudioClipEditorStore: ObservableObject {
         replacesCorruptDraft = false
 
         installPlayerObservers()
+        reloadPrivacy()
         startDraftLoad(sessionDir: newSession.sessionDir, durationMs: manifestDuration, epoch: activeEpoch)
         startMediaLoad(url: newSession.rawVideoURL, fallbackFps: newSession.manifest.fps, epoch: activeEpoch)
     }
@@ -806,6 +846,7 @@ final class StudioClipEditorStore: ObservableObject {
 
     func exportEditedMP4(to customURL: URL? = nil, render: @escaping (StudioClipDraft) async throws -> URL, onSaveDraft: (() -> Void)? = nil) {
         guard canEditDraft, !isExportingMP4, let session else { return }
+        if let problem = privacyReadError ?? privacyProblem { actionProblem = problem; return }
         exportTask?.cancel()
         pause()
 
@@ -917,6 +958,12 @@ final class StudioClipEditorStore: ObservableObject {
         let stitched = previewStitched
         let snapshotDraft = draft
         let targetFps = effectiveFps
+        guard permitsRawFrames else {
+            teardownCurrentPlayerItem()
+            isPreparingStitchedPreview = false
+            mediaError = privacyReadError ?? privacyProblem ?? "脱敏轨已启用。原片和拼接实时预览暂不可用，请导出成片核对遮罩、剪接和转场。"
+            return
+        }
         pause()
         mediaError = nil
         isPreparingStitchedPreview = stitched

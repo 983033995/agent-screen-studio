@@ -23,7 +23,7 @@ import {
   type ExtendedSessionManifest,
 } from "@agent-screen-studio/renderer";
 import type { RenderConfig } from "@agent-screen-studio/protocol";
-import { compileExportTimeline, probeFirstAudioTrack, resolveFFprobeBin, TIMELINE_PROJECT_FILE, writeLongFFmpegFilterScript } from "./export-session.js";
+import { PRIVACY_TRACK_FILE, readPrivacyTrack, verifyMaskMedia, compileExportTimeline, probeFirstAudioTrack, resolveFFprobeBin, TIMELINE_PROJECT_FILE, writeLongFFmpegFilterScript } from "./export-session.js";
 
 export type ActionEffect = "none" | "partial" | "applied" | "unknown";
 
@@ -291,6 +291,7 @@ function parseRectBox(raw: unknown): RectBox | undefined {
 const RESERVED_SESSION_PATHS = new Set([
   "manifest.json",
   "events.jsonl",
+  PRIVACY_TRACK_FILE,
   "camera_plan.json",
   TIMELINE_PROJECT_FILE,
   "ffmpeg-recipe.json",
@@ -1226,7 +1227,8 @@ export class SessionManager {
       let plan: ReturnType<typeof planCamera>;
       let timeline: ReturnType<typeof compileExportTimeline>;
       try {
-        plan = planner(manifest, events, input.plannerOptions);
+        plan = planner(manifest, events, input.plannerOptions, readPrivacyTrack(session.sessionDir, manifest, events));
+        if (shouldEncode) await verifyMaskMedia(ffprobeBin, mediaAbsPath, manifest, plan.masks);
         timeline = compileExportTimeline(manifest, plan, events, input.editOptions);
       } catch (err) {
         if (err instanceof McpToolError) {
@@ -1747,7 +1749,7 @@ export class SessionManager {
 
   private readEventsJsonl(eventsPath: string, sessionId: string): FocusEvent[] {
     if (!fs.existsSync(eventsPath)) {
-      return [];
+      throw new McpToolError({ code: "INVALID_SESSION_EVENTS", message: "找不到录制事件文件，无法验证脱敏轨", retryable: false, sessionId });
     }
     const raw = fs.readFileSync(eventsPath, "utf8");
     const events: FocusEvent[] = [];

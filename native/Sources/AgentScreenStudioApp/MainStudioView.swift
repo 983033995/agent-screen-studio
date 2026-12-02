@@ -39,29 +39,30 @@ final class StudioSessionThumbnailLoader: ObservableObject {
     }
 
     func thumbnail(for session: StudioSessionSummary) -> NSImage? {
-        thumbnails[session.sessionId]
+        session.blocksUnverifiedPlayback ? nil : thumbnails[session.id]
     }
 
     func ensureLoaded(for sessions: [StudioSessionSummary]) {
-        let validIds = Set(sessions.map(\.sessionId))
+        let validIds = Set(sessions.filter { !$0.blocksUnverifiedPlayback }.map(\.id))
+        thumbnails = thumbnails.filter { validIds.contains($0.key) }
         for (id, task) in inFlightTasks where !validIds.contains(id) {
             task.cancel()
             inFlightTasks.removeValue(forKey: id)
         }
 
         for session in sessions {
-            if thumbnails[session.sessionId] != nil || inFlightTasks[session.sessionId] != nil {
+            if thumbnails[session.id] != nil || inFlightTasks[session.id] != nil {
                 continue
             }
             guard let url = session.preferredPlaybackURL else { continue }
-            let sessionId = session.sessionId
+            let sessionId = session.id
             let durationMs = max(0, Int(session.manifest.durationMs))
 
             inFlightTasks[sessionId] = Task { [weak self] in
                 let cgImage = await Self.generateThumbnail(url: url, durationMs: durationMs)
-                guard let self else { return }
+                guard let self, !Task.isCancelled else { return }
                 self.inFlightTasks.removeValue(forKey: sessionId)
-                guard !Task.isCancelled, let cgImage else { return }
+                guard !session.blocksUnverifiedPlayback, let cgImage else { return }
                 self.thumbnails[sessionId] = NSImage(
                     cgImage: cgImage,
                     size: NSSize(width: cgImage.width, height: cgImage.height)
@@ -1091,12 +1092,9 @@ struct MainStudioView: View {
                 viewModel.revealSessionInFinder(session)
             }
             Button("另存为 MP4...") {
-                if viewModel.selectedSession?.sessionId != session.sessionId {
-                    selectSessionWithUnsavedGuard(session)
-                }
-                viewModel.saveEditedVideoAs()
+                viewModel.saveEditedVideoAs(session)
             }
-            .disabled(session.preferredPlaybackURL == nil)
+            .disabled(session.editedCopyURL == nil)
         }
     }
 
@@ -1139,6 +1137,7 @@ struct MainStudioView: View {
                     closeRequest: uiState.closeEditorRequest,
                     renderMovie: { try await viewModel.exportEditorDraft($0, session: session) },
                     onSave: {
+                        viewModel.refreshSessions()
                         viewModel.statusBannerMessage = "时间轴草稿已保存。点击「导出成片」更新 MP4。"
                     },
                     onClose: {
@@ -1219,7 +1218,7 @@ struct MainStudioView: View {
                         Image(systemName: "film.stack")
                             .font(.title2)
                             .foregroundStyle(StudioDesign.darkTextMuted)
-                        Text("未找到可播放的视频文件")
+                        Text(session.blocksUnverifiedPlayback ? "脱敏保护：进入剪辑检查遮罩或导出成片" : "未找到可播放的视频文件")
                             .font(.system(size: 12.5))
                             .foregroundStyle(StudioDesign.darkTextSecondary)
                     }
@@ -1419,12 +1418,12 @@ struct MainStudioView: View {
                         Spacer()
                         Button("另存副本…") {
                             uiState.exportOverlay = .none
-                            viewModel.saveEditedVideoAs()
+                            if let session = viewModel.selectedSession { viewModel.saveEditedVideoAs(session) }
                         }
                         .buttonStyle(.borderless)
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(palette.designBlueInk)
-                        .disabled(viewModel.selectedSession?.preferredPlaybackURL == nil)
+                        .disabled(viewModel.selectedSession?.editedCopyURL == nil)
                     }
 
                     if uiState.clipEditorHasUnsavedChanges {

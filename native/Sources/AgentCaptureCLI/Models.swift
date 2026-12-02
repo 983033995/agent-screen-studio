@@ -14,6 +14,21 @@ struct RectBox: Codable, Equatable, Sendable {
     let h: Double
 }
 
+/// Optional post-recording sidecar; capture does not write or modify this file.
+struct PrivacyTrackV1: Codable, Sendable {
+    struct Mask: Codable, Sendable {
+        let id: String
+        let startMs: Int
+        let endMs: Int
+        let bbox: RectBox
+    }
+
+    let schemaVersion: Int
+    let sessionId: String
+    let capturedMaskSeqs: [Int]
+    let masks: [Mask]
+}
+
 struct Point2D: Codable, Equatable, Sendable {
     let x: Double
     let y: Double

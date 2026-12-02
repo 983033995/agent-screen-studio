@@ -59,6 +59,18 @@
 - `overview`：显式要求拉回全景（`scale = 1.0`），并强制切断相邻焦点聚类。
 - `mask`：隐私遮罩区域标记（纯色块覆盖敏感控件）；必须携带有限数值的 `bbox`，满足 `w > 0 && h > 0` 且与参考归一化区域 `[0, 1] × [0, 1]` 的交集宽高均 `> 0`。
 
+### 3.1 录后脱敏轨（可选 `privacy-track.json`）
+
+未保存过脱敏轨时，每条录制 `mask` 事件默认覆盖原片全长。剪辑器保存单独的会话文件，不改动录制事件、运镜或剪辑草稿：
+
+```json
+{"schemaVersion":1,"sessionId":"example","capturedMaskSeqs":[7],"masks":[{"id":"mask_7","startMs":250,"endMs":900,"bbox":{"x":0.3,"y":0.2,"w":0.2,"h":0.1}}]}
+```
+
+`capturedMaskSeqs` 必须与原事件中升序、不重复的遮罩序号完全一致。`masks` 是保存后的完整列表，空数组表示用户明确移除了所有遮罩。ID 非空且唯一，时间是原片整数毫秒，包含两个端点；区域是左上原点的归一化矩形，必须完整落在画面内。新增区域与录制区域使用相同的坐标系。文件不可读、版本或会话不符、行无效、几何变化无法验证时拒绝输出视频。
+
+实际导出先在原始视频帧覆盖不透明色块，再转换帧率、运镜、裁剪、变速、转场和画布包装。含遮罩时不提供原片或拼接实时预览，也不从旧成片或原片生成缩略图；请重新导出核对。
+
 ## 4. `agent-capture` CLI 与 `record` 单行 JSONL 控制协议（stdin / stdout）
 
 新增子命令与参数：
@@ -159,7 +171,7 @@
   2. 当 `showClickEffects === true` 时启用点击高亮，使用 `clickEffectStyle ?? "ring"`；
   3. 当 `showClickEffects` 缺省（`undefined`）时，若提供了有效的 `clickEffectStyle` 则启用对应样式（兼容 CLI `--click-effect <style>` 与 MCP 仅传 `renderConfig.clickEffectStyle`），否则关闭。
 - **坐标、遮罩与切片边界约定**：
-  - 点击高亮在源视频坐标系（`sourceWidth × sourceHeight`）叠加，位于隐私遮罩（`drawbox`）与运镜裁剪（`zoompan`）之前；
+  - 点击高亮在源视频坐标系（`sourceWidth × sourceHeight`）叠加，位于隐私遮罩（`drawbox`）之后、运镜裁剪（`zoompan`）之前；
   - 仅在 `TimelineProjectV1.clips` 保留的源时间片段 `[sourceStartMs, sourceEndMs)` 内触发，脉冲结束时刻受所在片段 `sourceEndMs` 截断，绝不越界到已裁剪或相邻切片；
   - 若脉冲时间窗与像素包围盒与任意 `MaskRegion` 相交，则抑制该次点击高亮，避免泄露遮罩区域内交互位置。
 
