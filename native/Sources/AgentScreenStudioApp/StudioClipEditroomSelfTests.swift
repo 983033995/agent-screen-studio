@@ -586,11 +586,7 @@ enum StudioClipEditroomSelfTests {
 
             for (index, handler) in handlers.enumerated() {
                 let expectedFrequency = handler == "system" ? 440.0 : 880.0
-                let decoded = try runMediaTool(ffmpegURL, arguments: [
-                    "-v", "error", "-ss", "1.27", "-i", outputURL.path,
-                    "-map", "0:a:\(index)", "-t", "0.30", "-vn", "-ac", "1", "-ar", "48000",
-                    "-f", "s16le", "-acodec", "pcm_s16le", "-",
-                ])
+                let decoded = try await decodeTransitionAudio(outputURL, index: index)
                 let powers = tonePowers(pcm16le: decoded, frequencies: [440, 880])
                 let wantedIndex = expectedFrequency == 440 ? 0 : 1
                 let otherIndex = 1 - wantedIndex
@@ -598,6 +594,38 @@ enum StudioClipEditroomSelfTests {
                     "Final \(handler) track must decode its own \(Int(expectedFrequency))Hz tone, got power \(powers)")
             }
         }
+    }
+
+    // Decode the delivered audio with macOS itself. The portable FFmpeg is not
+    // required to ship a raw PCM muxer just to inspect a fraction of a second.
+    private static func decodeTransitionAudio(_ url: URL, index: Int) async throws -> Data {
+        let asset = AVURLAsset(url: url)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        guard tracks.indices.contains(index) else { throw CaptureBridgeError.invalidOutput("Missing test audio track") }
+        let reader = try AVAssetReader(asset: asset)
+        reader.timeRange = CMTimeRange(start: CMTime(value: 1270, timescale: 1000), duration: CMTime(value: 300, timescale: 1000))
+        let output = AVAssetReaderTrackOutput(track: tracks[index], outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16, AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ])
+        guard reader.canAdd(output) else { throw CaptureBridgeError.invalidOutput("Cannot read test audio track") }
+        reader.add(output)
+        guard reader.startReading() else { throw CaptureBridgeError.invalidOutput("Cannot start test audio decoder") }
+        var decoded = Data()
+        while let sample = output.copyNextSampleBuffer(), let block = CMSampleBufferGetDataBuffer(sample) {
+            let length = CMBlockBufferGetDataLength(block)
+            var packet = Data(count: length)
+            let status = packet.withUnsafeMutableBytes { bytes in
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: bytes.baseAddress!)
+            }
+            guard status == noErr else { throw CaptureBridgeError.invalidOutput("Cannot read PCM samples") }
+            decoded.append(packet)
+        }
+        guard reader.status == .completed, decoded.count >= 20_000 else {
+            throw CaptureBridgeError.invalidOutput("Incomplete decoded transition audio")
+        }
+        return decoded
     }
 
     private static func runMediaTool(_ executable: URL, arguments: [String]) throws -> Data {

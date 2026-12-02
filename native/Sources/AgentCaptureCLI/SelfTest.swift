@@ -34,6 +34,23 @@ private final class CapturedFatalState: @unchecked Sendable {
     }
 }
 
+private final class CameraGateWinnerState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var winner = false
+
+    func set(_ value: Bool) {
+        lock.lock()
+        winner = value
+        lock.unlock()
+    }
+
+    func get() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return winner
+    }
+}
+
 enum SelfTester {
     private struct AssertionFailure: Error {
         let message: String
@@ -79,6 +96,48 @@ enum SelfTester {
         try expect(microphone.check(at: 2 * threshold + 13) == .interrupted, "Detect a later interruption again")
     }
 
+    private static func testCameraCliOptionAndSyncOffset() throws {
+        let base = ["--window-id", "10", "--out", "/tmp/s"]
+        let defaults = try parseRecordCliArgs(base).get()
+        try expect(defaults.cameraDeviceID == nil, "Camera capture must remain off by default")
+        let selected = try parseRecordCliArgs(base + ["--camera-device", "camera-1"]).get()
+        try expect(selected.cameraDeviceID == "camera-1", "Explicit camera device ID must be preserved")
+        if case .success = parseRecordCliArgs(base + ["--camera-device", "--system-audio"]) {
+            throw AssertionFailure(message: "A missing camera ID must not consume the next option")
+        }
+        if case .success = parseRecordCliArgs(base + ["--camera-device", "camera-1", "--camera-device", "camera-2"]) {
+            throw AssertionFailure(message: "Duplicate camera device IDs must be rejected")
+        }
+
+        let screenPTS = CMTime(value: 100, timescale: 100)
+        try expect(CaptureCameraTimeline.offsetMs(cameraPTS: CMTime(value: 225, timescale: 100), screenPTS: screenPTS) == 1_250,
+                   "Camera offset must use the source clock delta in milliseconds")
+        try expect(CaptureCameraTimeline.offsetMs(cameraPTS: CMTime(value: 99, timescale: 100), screenPTS: screenPTS) == 0,
+                   "A tiny timestamp lead must safely round down to a nonnegative camera offset")
+        try expect(CaptureCameraTimeline.offsetMs(cameraPTS: CMTime(value: 97, timescale: 100), screenPTS: screenPTS) == nil,
+                   "A camera track materially before the screen anchor must be rejected")
+    }
+
+    private static func testCameraStopDeadlineResolvesBeforeHungQueueAndOnlyOnce() async throws {
+        let queue = DispatchQueue(label: "agent.capture.camera.finish-gate-self-test")
+        queue.suspend()
+        let lateAttemptWon = CameraGateWinnerState()
+        let lateTrack = RecordingCameraTrack(mediaPath: "media/camera.mov", startOffsetMs: 0)
+        let result = await withCheckedContinuation { (continuation: CheckedContinuation<RecordingCameraTrack?, Never>) in
+            let gate = CameraFinishGate(continuation)
+            queue.async {
+                lateAttemptWon.set(gate.resolve(lateTrack))
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(30)) {
+                _ = gate.resolve(nil)
+                queue.resume()
+            }
+        }
+        try expect(result == nil, "The camera deadline must resume with no track before hung queue cleanup")
+        await withCheckedContinuation { done in queue.async { done.resume() } }
+        try expect(!lateAttemptWon.get(), "A late finish must not publish a camera track after timeout won")
+    }
+
     static func runAll() async -> SelfTestReport {
         let syncCases: [(String, () throws -> Void)] = [
             ("first_frame_anchor_compensates_delay", testFirstFrameAnchorDelay),
@@ -99,6 +158,7 @@ enum SelfTester {
             ("display_max_pixel_width_scaling_and_scale_factor", testDisplayMaxPixelWidthScaling),
             ("display_cli_arg_parsing_and_mutual_exclusion", testDisplayCliArgParsing),
             ("audio_cli_flags_are_explicit_and_independent", testAudioCliFlags),
+            ("camera_capture_is_opt_in_and_uses_screen_clock_offset", testCameraCliOptionAndSyncOffset),
             ("audio_interruption_emits_once_then_resumes", testAudioInterruption),
             ("display_mode_geometry_and_auto_app_switch_debounce", testDisplayGeometryAndAutoAppSwitchDebounce),
             ("display_region_cli_parsing_and_bounds_validation", testDisplayRegionCliParsingAndBoundsValidation),
@@ -107,6 +167,7 @@ enum SelfTester {
         ]
 
         let asyncCases: [(String, () async throws -> Void)] = [
+            ("camera_stop_deadline_precedes_hung_queue_and_resolves_once", testCameraStopDeadlineResolvesBeforeHungQueueAndOnlyOnce),
             ("pending_geometry_blocks_input_until_frame_commits", testPendingGeometryUntilFrameCommits),
             ("interleaved_stale_frame_preserves_newer_pending_geometry", testInterleavedStaleFramePreservesPending),
             ("stale_sampled_frame_before_pending_observation_is_rejected", testStaleSampledFrameBeforePendingRejected),

@@ -8,6 +8,8 @@
     <string>Agent Screen Studio Capture</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>录制时，仅在你选择麦克风后采集该设备的声音。</string>
+    <key>NSCameraUsageDescription</key>
+    <string>仅在你选择摄像头录制后采集该设备的视频。</string>
     <key>NSAudioCaptureUsageDescription</key>
     <string>录制时，仅在你开启系统声音后采集录制目标的声音。</string>
 </dict>

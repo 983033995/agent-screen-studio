@@ -74,6 +74,8 @@ https://github.com/user-attachments/assets/59bcc8e3-a9ba-4f98-a2f5-edf611926e33
 
 ## 核心功能特性
 
+- **停止即保存**：原片落盘后即可在「成片与会话」打开工程或继续录制。自动生成 MP4 在后台运行，导出失败可以从原会话重试。
+- **摄像头画中画**：在录制页打开摄像头、选择设备，再开始录制。「运镜 → 摄像头画中画」可调整大小、圆角和四角位置；选中带摄像头的会话后也能改样式并重新生成成片。屏幕与摄像头分别保存，屏幕上的脱敏遮罩不会遮盖摄像头画面。
 - **原生零第三方依赖采集 (`native/`)**：纯 Apple 系统框架实现（`ScreenCaptureKit`、`AVFoundation`、`AVKit`、`ApplicationServices`、`CoreGraphics`、`AppKit`、`SwiftUI`、`Network`），录制无系统光标原片（`showsCursor = false`），全部事件基于单调时钟 `mach_continuous_time()` 对齐 `ptsUs`。
 - **桌面端 / 菜单栏 / 框选录制**：支持单窗口、全屏与任意显示器拖拽框选录制，支持全局快捷键（`⌃⌥⌘R` 开始/停止、`⌃⌥⌘A` 框选录制）及系统浅色/深色外观同步。
 - **7 种智能运镜风格**：`cinematic`、`snappy`、`arc`、`cut`、`steady`、`drift`、`pulse`，支持相邻点击防眩晕聚类、舒适倍率钳制与全景回拉。

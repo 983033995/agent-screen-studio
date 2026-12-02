@@ -101,6 +101,11 @@ struct StudioGeometryEpochInfo: Codable, Equatable, Sendable {
     let scaleFactor: Double
 }
 
+struct StudioRecordedCamera: Codable, Equatable, Sendable {
+    let mediaPath: String
+    let startOffsetMs: Int
+}
+
 struct StudioSessionManifest: Codable, Equatable, Sendable {
     let schemaVersion: Int
     let sessionId: String
@@ -120,6 +125,7 @@ struct StudioSessionManifest: Codable, Equatable, Sendable {
     let display: StudioDisplayInfo?
     let excludedBundleIds: [String]?
     var audioTracks: [StudioAudioTrack]? = nil
+    var cameraTrack: StudioRecordedCamera? = nil
 }
 
 struct StudioFocusEvent: Codable, Equatable, Sendable {
@@ -463,6 +469,8 @@ struct StudioRecordLineEnvelope: Codable, Sendable {
     let ok: Bool?
     let error: StudioRecordErrorPayload?
     let source: StudioAudioSource?
+    let message: String?
+    let interrupted: Bool?
 }
 
 struct StudioSessionSummary: Identifiable, Equatable, Sendable {

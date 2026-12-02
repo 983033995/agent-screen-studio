@@ -20,6 +20,29 @@ enum CaptureBridgeError: Error, LocalizedError {
 }
 
 enum CaptureBridge {
+    static func listWebcamDevices(agentCaptureURL: URL) throws -> [StudioWebcamDevice] {
+        let process = Process()
+        process.executableURL = agentCaptureURL
+        process.arguments = ["list-cameras", "--json"]
+        let output = Pipe()
+        let error = Pipe()
+        process.standardOutput = output
+        process.standardError = error
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        let stderr = error.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            let detail = String(decoding: stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw CaptureBridgeError.processFailed(detail.isEmpty ? "读取摄像头列表失败。" : detail)
+        }
+        do {
+            return try JSONDecoder().decode([StudioWebcamDevice].self, from: data)
+        } catch {
+            throw CaptureBridgeError.invalidOutput("摄像头列表格式无效：\(error.localizedDescription)")
+        }
+    }
+
     static func checkPermissions() -> StudioPermissionStatus {
         StudioPermissionStatus(
             screenRecording: CGPreflightScreenCaptureAccess(),
@@ -447,6 +470,7 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
     typealias StoppedHandler = @MainActor @Sendable (_ manifestPath: String?) -> Void
     typealias FailureHandler = @MainActor @Sendable (_ message: String) -> Void
     typealias AudioWarningHandler = @MainActor @Sendable (_ source: StudioAudioSource, _ interrupted: Bool) -> Void
+    typealias CameraWarningHandler = @MainActor @Sendable (_ message: String, _ interrupted: Bool) -> Void
     typealias AutoFocusHandler = @MainActor @Sendable (_ focus: ObservedClickFocus) -> Void
 
     private final class EventMonitorTokenBox: @unchecked Sendable {
@@ -475,6 +499,7 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
     private let onStopped: StoppedHandler
     private let onFailure: FailureHandler
     private let onAudioWarning: AudioWarningHandler
+    private let onCameraWarning: CameraWarningHandler
 
     deinit {
         stateLock.lock()
@@ -506,7 +531,8 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
         outDir: URL,
         fps: Int,
         hideCursor: Bool,
-        audio: StudioCaptureAudioOptions = .init()
+        audio: StudioCaptureAudioOptions = .init(),
+        cameraDeviceID: String? = nil
     ) -> [String] {
         var args = ["record"]
         switch target {
@@ -533,6 +559,9 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
             "--hide-cursor", hideCursor ? "true" : "false"
         ])
         args += audio.arguments
+        if let cameraDeviceID, !cameraDeviceID.isEmpty {
+            args += ["--camera-device", cameraDeviceID]
+        }
         return args
     }
 
@@ -565,16 +594,19 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
         fps: Int,
         hideCursor: Bool,
         audio: StudioCaptureAudioOptions = .init(),
+        cameraDeviceID: String? = nil,
         onReady: @escaping ReadyHandler,
         onStopped: @escaping StoppedHandler,
         onFailure: @escaping FailureHandler,
-        onAudioWarning: @escaping AudioWarningHandler = { _, _ in }
+        onAudioWarning: @escaping AudioWarningHandler = { _, _ in },
+        onCameraWarning: @escaping CameraWarningHandler = { _, _ in }
     ) throws {
         self.captureTarget = target
         self.onReady = onReady
         self.onStopped = onStopped
         self.onFailure = onFailure
         self.onAudioWarning = onAudioWarning
+        self.onCameraWarning = onCameraWarning
 
         let proc = Process()
         proc.executableURL = agentCaptureURL
@@ -583,7 +615,8 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
             outDir: outDir,
             fps: fps,
             hideCursor: hideCursor,
-            audio: audio
+            audio: audio,
+            cameraDeviceID: cameraDeviceID
         )
 
         let stdinPipe = Pipe()
@@ -1028,6 +1061,10 @@ final class ActiveCaptureSessionController: @unchecked Sendable {
             guard let source = envelope.source, let status = envelope.status,
                   status == "interrupted" || status == "resumed" else { return }
             DispatchQueue.main.async { self.onAudioWarning(source, status == "interrupted") }
+        case "camera_warning":
+            guard let message = envelope.message,
+                  let interrupted = envelope.interrupted else { return }
+            DispatchQueue.main.async { self.onCameraWarning(message, interrupted) }
         case "fatal":
             stateLock.lock()
             finished = true

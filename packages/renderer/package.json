@@ -16,6 +16,6 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test dist/renderer.test.js dist/audio.test.js"
+    "test": "node --test dist/renderer.test.js dist/audio.test.js dist/camera-overlay.test.js"
   }
 }

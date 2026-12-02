@@ -248,12 +248,24 @@ fixture="$WORK_DIR/Synthetic Session"
 mkdir -p "$fixture/media"
 "$BIN/ffmpeg" -v error -f lavfi -i color=c=red:s=320x180:r=24:d=1 -f lavfi -i sine=duration=1 \
   -c:v libx264 -pix_fmt yuv420p -c:a aac "$fixture/media/screen.mov"
+"$BIN/ffmpeg" -v error -f lavfi -i color=c=blue:s=80x48:r=24:d=0.6 -c:v libx264 "$fixture/media/camera.mov"
 cat > "$fixture/manifest.json" <<'JSON'
-{"schemaVersion":1,"sessionId":"portable","createdAt":"2026-01-01T00:00:00Z","anchorHostTimeNs":1,"durationMs":1000,"fps":24,"sourceWidth":320,"sourceHeight":180,"scaleFactor":1,"showsCursor":false,"mediaPath":"media/screen.mov","eventsPath":"events.jsonl","window":{"windowId":1,"pid":1,"appName":"Fixture","title":"Fixture","bounds":{"x":0,"y":0,"w":320,"h":180},"isOnScreen":true,"layer":0}}
+{"schemaVersion":1,"sessionId":"portable","createdAt":"2026-01-01T00:00:00Z","anchorHostTimeNs":1,"durationMs":1000,"fps":24,"sourceWidth":320,"sourceHeight":180,"scaleFactor":1,"showsCursor":false,"mediaPath":"media/screen.mov","eventsPath":"events.jsonl","cameraTrack":{"mediaPath":"media/camera.mov","startOffsetMs":250},"window":{"windowId":1,"pid":1,"appName":"Fixture","title":"Fixture","bounds":{"x":0,"y":0,"w":320,"h":180},"isOnScreen":true,"layer":0}}
 JSON
 : > "$fixture/events.jsonl"
 (cd / && FFMPEG_BIN="$BIN/ffmpeg" "$BIN/node" "$RELOCATED_APP/Contents/Resources/pipeline/export-session.js" \
   --session-dir "$fixture" --width 320 --height 180 --fps 24 --encode true --output-name portable.mp4)
 streams="$("$BIN/ffprobe" -v error -show_entries stream=codec_name -of csv=p=0 "$fixture/portable.mp4")"
 grep -qx h264 <<< "$streams" && grep -qx aac <<< "$streams" || fail "missing video or audio after export: $streams"
+"$BIN/node" - "$BIN/ffmpeg" "$fixture/portable.mp4" <<'NODE'
+const {execFileSync} = require("node:child_process");
+const [ffmpeg, movie] = process.argv.slice(2);
+for (const [time, expectBlue] of [["0.08",false],["0.50",true],["0.92",false]]) {
+  const rgb = execFileSync(ffmpeg, ["-v","error","-ss",time,"-i",movie,"-vf","crop=2:2:274:150",
+    "-frames:v","1","-pix_fmt","rgb24","-f","rawvideo","-"]);
+  if (rgb.length !== 12 || (expectBlue ? rgb[2] - rgb[0] : rgb[0] - rgb[2]) < 120)
+    throw Error("Incorrect camera overlay in relocated bundle at "+time+" s");
+}
+console.log("  synthetic camera overlay OK (before start, visible, after EOF)");
+NODE
 echo "[verify-app] PORTABLE: $APP_PATH"

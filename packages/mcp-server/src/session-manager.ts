@@ -25,6 +25,7 @@ import {
 } from "@agent-screen-studio/renderer";
 import type { RenderConfig } from "@agent-screen-studio/protocol";
 import { PRIVACY_TRACK_FILE, readPrivacyTrack, restoreEditedCamera, verifyMaskMedia, compileExportTimeline, ExportSessionError, selectExportAudioTracks, resolveFFprobeBin, TIMELINE_PROJECT_FILE, writeLongFFmpegFilterScript } from "./export-session.js";
+import { applyCameraOverlayToRecipe } from "@agent-screen-studio/renderer";
 
 export type ActionEffect = "none" | "partial" | "applied" | "unknown";
 
@@ -90,6 +91,7 @@ export interface StartRecordingInput {
   systemAudio?: boolean;
   microphone?: boolean;
   microphoneDeviceId?: string;
+  cameraDeviceId?: string;
 }
 
 export interface StartRecordingOutput {
@@ -303,6 +305,8 @@ const RESERVED_SESSION_PATHS = new Set([
   "hyperframes-scene.json",
   "media",
   "media/screen.mov",
+  "media/camera.mov",
+  "camera-layout.json",
 ]);
 
 function validateSafeEncodeOutputPath(
@@ -560,6 +564,7 @@ export class SessionManager {
       String(input.hideCursor),
     ];
     if (input.systemAudio) args.push("--system-audio");
+    if (input.cameraDeviceId) args.push("--camera-device", input.cameraDeviceId);
     if (input.microphone && input.microphoneDeviceId) {
       args.push("--microphone", input.microphoneDeviceId);
     }
@@ -1289,7 +1294,8 @@ export class SessionManager {
 
       try {
         const recipe = writeRecipe || shouldEncode
-          ? buildFFmpegRecipe({ ...renderInput, outputPath: relOutputPath })
+          ? await applyCameraOverlayToRecipe(buildFFmpegRecipe({ ...renderInput, outputPath: relOutputPath }),
+              timeline, session.sessionDir, manifest, ffprobeBin)
           : undefined;
         const scene = writeScene ? buildHyperFramesScene(renderInput) : undefined;
         writeFileAtomic(cameraPlanPath, JSON.stringify(plan, null, 2) + "\n");

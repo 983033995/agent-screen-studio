@@ -502,6 +502,8 @@ struct MainStudioView: View {
                     displaySourceList
                 }
 
+                webcamRecordSetup
+
                 Rectangle()
                     .fill(palette.hairline)
                     .frame(height: 1)
@@ -515,6 +517,60 @@ struct MainStudioView: View {
                 recorderPermissionFooter
             }
             .padding(12)
+        }
+    }
+
+    private var webcamRecordSetup: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 7) {
+                Image(systemName: "video")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.designBlueInk)
+                Toggle("摄像头", isOn: $viewModel.webcamRecordingEnabled)
+                    .toggleStyle(.switch)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .disabled(viewModel.recordingState.isBusy)
+                Spacer(minLength: 0)
+                Button {
+                    viewModel.refreshWebcamDevices()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(palette.textSecondary)
+                }
+                .buttonStyle(.plain)
+                .help("刷新摄像头设备")
+                .accessibilityLabel("刷新摄像头设备")
+            }
+            HStack(spacing: 6) {
+                Picker("摄像头设备", selection: $viewModel.selectedWebcamDeviceID) {
+                    Text("选择摄像头…").tag(Optional<String>.none)
+                    ForEach(viewModel.webcamDevices) { device in
+                        Text(device.name).tag(Optional(device.id))
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .disabled(!viewModel.webcamRecordingEnabled || viewModel.recordingState.isBusy)
+            }
+            if viewModel.webcamDevices.isEmpty {
+                Text("未检测到设备；插入后刷新。摄像头默认关闭。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(palette.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if viewModel.webcamRecordingEnabled {
+                Text("摄像头只在录制开始后启动。样式在右侧「运镜」中调整。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(palette.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.elevatedWell))
+        .onAppear { viewModel.refreshWebcamDevices() }
+        .onChange(of: viewModel.webcamRecordingEnabled) { _, enabled in
+            if enabled && viewModel.webcamDevices.isEmpty { viewModel.refreshWebcamDevices() }
         }
     }
 

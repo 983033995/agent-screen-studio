@@ -65,6 +65,14 @@ export interface RecordingAudioTrack {
   index: number;
 }
 
+/** Optional independently captured camera movie. Offset is relative to screen-video t=0. */
+export interface RecordingCameraTrack {
+  /** Session-relative camera movie path. */
+  mediaPath: string;
+  /** First camera frame position on the screen recording source clock. */
+  startOffsetMs: number;
+}
+
 export interface SessionManifest {
   schemaVersion: number;
   sessionId: string;
@@ -81,6 +89,7 @@ export interface SessionManifest {
   showsCursor: boolean;
   mediaPath: string;
   audioTracks?: RecordingAudioTrack[];
+  cameraTrack?: RecordingCameraTrack;
   eventsPath: string;
   geometryEpochs?: GeometryEpochInfo[];
   captureMode?: CaptureMode;
@@ -159,6 +168,12 @@ export interface RecordAudioWarningMessage {
   status: "interrupted" | "resumed";
 }
 
+export interface RecordCameraWarningMessage {
+  type: "camera_warning";
+  message: string;
+  interrupted: boolean;
+}
+
 export interface RecordResultMessage<T = unknown> {
   type: "result";
   requestId: string | null;
@@ -178,6 +193,7 @@ export type RecordStdoutMessage =
   | RecordReadyMessage
   | RecordFatalMessage
   | RecordAudioWarningMessage
+  | RecordCameraWarningMessage
   | RecordResultMessage
   | RecordStoppedMessage;
 

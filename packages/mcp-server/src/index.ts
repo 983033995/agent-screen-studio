@@ -286,6 +286,7 @@ export function createAgentScreenStudioServer(
         systemAudio: z.boolean().optional(),
         microphone: z.boolean().optional(),
         microphoneDeviceId: z.string().min(1).optional(),
+        cameraDeviceId: z.string().min(1).optional().describe("Optional camera ID from agent-capture list-cameras --json. Camera recording is off unless selected."),
       },
     },
     async (args) =>
@@ -299,6 +300,7 @@ export function createAgentScreenStudioServer(
           systemAudio: args.systemAudio ?? false,
           microphone: args.microphone ?? false,
           microphoneDeviceId: args.microphoneDeviceId,
+          cameraDeviceId: args.cameraDeviceId,
         })
       )
   );

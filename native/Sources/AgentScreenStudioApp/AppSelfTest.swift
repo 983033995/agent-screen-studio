@@ -25,6 +25,8 @@ enum AppSelfTest {
             ("zoom_segment_decodes_points_and_legacy_keyframes", testZoomSegmentDecoding),
             ("session_loader_reads_display_manifest_points_and_timeline_project", testDisplaySessionAndTimelineLoader),
             ("export_and_record_bridge_arguments_align_v2_cli_flags", testBridgeArguments),
+            ("webcam_layout_persists_export_contract", testWebcamLayoutPersistence),
+            ("programmatic_webcam_requires_explicit_camera_device", testProgrammaticWebcamSelection),
             ("clip_draft_persists_ordered_ranges_without_changing_source", testClipDraft),
             ("clip_scrubbing_coalesces_and_preserves_the_final_seek", testClipScrub),
             ("runtime_path_resolver_prefers_environment_overrides", testRuntimePathResolver),
@@ -91,6 +93,13 @@ enum AppSelfTest {
         let args = ActiveCaptureSessionController.buildRecordArguments(
             target: .display(display, excludeBundleIds: [], maxPixelWidth: 3840, region: crop),
             outDir: URL(fileURLWithPath: "/unused"), fps: 30, hideCursor: false)
+        try assertCondition(!args.contains("--camera-device"), "Camera capture must remain off by default")
+        let withCamera = ActiveCaptureSessionController.buildRecordArguments(
+            target: .display(display, excludeBundleIds: [], maxPixelWidth: 3840, region: crop),
+            outDir: URL(fileURLWithPath: "/unused"), fps: 30, hideCursor: false,
+            cameraDeviceID: "synthetic-camera-id")
+        try assertCondition(withCamera.contains("--camera-device") && withCamera.contains("synthetic-camera-id"),
+                            "Explicitly selected camera must reach the capture process")
         let bounds = ActiveCaptureSessionController.effectiveCaptureBounds(for: display, region: crop)
         try assertCondition(args.contains("--region") && args.contains("0,80,480,180"), "Reverse drag must clip to the starting screen")
         try assertCondition(bounds == .init(x: -1200, y: -220, w: 480, h: 180), "Click coordinates must use cropped global bounds")
@@ -133,6 +142,37 @@ enum AppSelfTest {
         }
         try assertCondition(abs(refined.cursor.x - 0.5) < 0.001, "Expected center x == 0.5")
         try assertCondition(abs(refined.bbox.w - 0.2) < 0.01, "Expected AX refined width ~0.2")
+    }
+
+    private static func testWebcamLayoutPersistence() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("webcam-layout-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let layout = StudioWebcamLayout(schemaVersion: 1, size: 0.37, cornerRadius: 0.25, position: .topLeft)
+        try layout.save(to: root)
+        guard let loaded = StudioWebcamLayout.load(from: root) else {
+            throw NSError(domain: "AppSelfTest", code: 4, userInfo: [NSLocalizedDescriptionKey: "Persisted webcam layout did not load"])
+        }
+        try assertCondition(loaded == layout, "Camera layout JSON must roundtrip its size, corner radius, and position")
+        let data = try Data(contentsOf: root.appendingPathComponent("camera-layout.json"))
+        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        try assertCondition(object?["schemaVersion"] as? Int == 1 && object?["position"] as? String == "topLeft",
+                            "Camera layout must use the shared v1 manifest keys")
+    }
+
+    private static func testProgrammaticWebcamSelection() throws {
+        let inheritedGUISelection = StudioWebcamCaptureSelection.resolve(
+            isProgrammatic: true, requestedProgrammaticDeviceID: nil,
+            guiEnabled: true, guiSelectedDeviceID: "gui-camera")
+        try assertCondition(inheritedGUISelection == nil, "Loopback recording must never inherit the GUI camera selection")
+        let explicit = StudioWebcamCaptureSelection.resolve(
+            isProgrammatic: true, requestedProgrammaticDeviceID: "api-camera",
+            guiEnabled: false, guiSelectedDeviceID: nil)
+        try assertCondition(explicit == "api-camera", "Programmatic recording must accept its explicit camera device ID")
+        let gui = StudioWebcamCaptureSelection.resolve(
+            isProgrammatic: false, requestedProgrammaticDeviceID: nil,
+            guiEnabled: true, guiSelectedDeviceID: "gui-camera")
+        try assertCondition(gui == "gui-camera", "GUI camera opt-in must use its selected device")
     }
 
     private static func testSessionLoader() throws {

@@ -110,6 +110,20 @@ test("buildFFmpegRecipe generates drawbox, zoompan, pad and safe args array", ()
   assert.equal(recipe.args[recipe.args.length - 1], "screen-edited.mp4");
 });
 
+test("audio exports select the fast AAC encoder to avoid long stalls on sparse input", () => {
+  const recipe = buildFFmpegRecipe({
+    manifest: makeManifest({ audioTracks: [{ source: "microphone", index: 0 }] }),
+    plan: makePlan(),
+    config: { width: 640, height: 360, fps: 30 },
+    audioTrackIndices: [0],
+  });
+
+  const coderFlag = recipe.args.indexOf("-aac_coder");
+  assert.ok(coderFlag >= 0, "audio export must select an explicit AAC coder");
+  assert.equal(recipe.args[coderFlag + 1], "fast");
+  assert.ok(recipe.args.includes("[aout]"), "audio export must retain the timeline-mapped stream");
+});
+
 test("computeMaskSourceRectPx rounds outward to fully cover fractional edge pixels", () => {
   // Exact fractional boundaries: left=10.7 -> floor=10, right=10.7+15.6=26.3 -> ceil=27 (w=17)
   const rect = computeMaskSourceRectPx({ x: 0.107, y: 0.209, w: 0.156, h: 0.105 }, 100, 100);

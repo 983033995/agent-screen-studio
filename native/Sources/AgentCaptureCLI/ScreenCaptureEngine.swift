@@ -361,6 +361,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private var videoInput: AVAssetWriterInput?
     private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
     private let audio = CaptureAudioRecorder()
+    private var cameraRecorder: CaptureCameraRecorder?
     private var audioTimer: DispatchSourceTimer?
     // Only held when audio is enabled; ScreenCaptureKit may stop sending new pixels on a static screen.
     private var lastAudioVideoBuffer: CVPixelBuffer?
@@ -981,7 +982,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         }
     }
 
-    func start(audio options: CaptureAudioOptions = .init()) async throws -> RecordReadyMessage {
+    func start(audio options: CaptureAudioOptions = .init(), cameraDeviceID: String? = nil) async throws -> RecordReadyMessage {
         guard CGPreflightScreenCaptureAccess() else {
             closeEventsHandleLoggingFailure(context: "permission_denied")
             throw CaptureEngineError.permissionDenied("Screen Recording permission is not granted")
@@ -990,6 +991,14 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             try await CaptureMicrophones.authorize(id)
         } else {
             nil as AVCaptureDevice?
+        }
+        if let cameraDeviceID {
+            let device = try await CaptureCameras.authorize(cameraDeviceID)
+            cameraRecorder = try CaptureCameraRecorder(
+                device: device,
+                outputURL: outDir.appendingPathComponent("media/camera.mov"),
+                warning: { JSONOut.emitLine($0) }
+            )
         }
 
         let filter: SCContentFilter
@@ -1224,6 +1233,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             stopGeometryMonitorTimer()
             stopWorkspaceActivationObserver()
             try? await stream.stopCapture()
+            cameraRecorder?.cancel()
             await finishOrCancelWriter(cancelOnly: true)
             closeEventsHandleLoggingFailure(context: "start_abort")
             throw error
@@ -2234,6 +2244,14 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             )
         }
 
+        let cameraTrack: RecordingCameraTrack?
+        if snapshot.started, !shouldCancelOnly, stopStreamError == nil {
+            cameraTrack = await cameraRecorder?.stop(screenFirstPTS: snapshot.firstPTS)
+        } else {
+            cameraRecorder?.cancel()
+            cameraTrack = nil
+        }
+
         if let unresolved = snapshot.unresolvedReason {
             throw CaptureEngineError.geometryMappingUnresolved(unresolved)
         }
@@ -2307,7 +2325,8 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             captureMode: captureMode,
             display: captureMode == .display ? initialDisplayInfo : nil,
             excludedBundleIds: captureMode == .display ? excludedBundleIds : nil,
-            audioTracks: audioTracks
+            audioTracks: audioTracks,
+            cameraTrack: cameraTrack
         )
 
         let manifestURL = outDir.appendingPathComponent("manifest.json")
@@ -2604,6 +2623,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
                     )
                 ]
             }
+            cameraRecorder?.beginCapture()
             resolveReadyIfPossible()
             return
         }

@@ -88,6 +88,17 @@ struct RecordingAudioTrack: Codable, Sendable {
     let index: Int
 }
 
+struct RecordingCameraTrack: Codable, Sendable {
+    let mediaPath: String
+    let startOffsetMs: Int
+}
+
+struct RecordCameraWarningMessage: Encodable, Sendable {
+    let type = "camera_warning"
+    let message: String
+    let interrupted: Bool
+}
+
 enum RecordAudioStatus: String, Codable, Sendable {
     case interrupted
     case resumed
@@ -115,6 +126,7 @@ struct SessionManifest: Codable, Sendable {
     let showsCursor: Bool
     let mediaPath: String
     let audioTracks: [RecordingAudioTrack]?
+    let cameraTrack: RecordingCameraTrack?
     let eventsPath: String
     let geometryEpochs: [GeometryEpochInfo]?
     let captureMode: CaptureMode?
@@ -141,7 +153,8 @@ struct SessionManifest: Codable, Sendable {
         captureMode: CaptureMode? = nil,
         display: DisplayInfo? = nil,
         excludedBundleIds: [String]? = nil,
-        audioTracks: [RecordingAudioTrack]? = nil
+        audioTracks: [RecordingAudioTrack]? = nil,
+        cameraTrack: RecordingCameraTrack? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.sessionId = sessionId
@@ -158,6 +171,7 @@ struct SessionManifest: Codable, Sendable {
         self.showsCursor = showsCursor
         self.mediaPath = mediaPath
         self.audioTracks = audioTracks
+        self.cameraTrack = cameraTrack
         self.eventsPath = eventsPath
         self.geometryEpochs = geometryEpochs
         self.captureMode = captureMode

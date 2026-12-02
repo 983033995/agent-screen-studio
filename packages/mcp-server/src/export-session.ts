@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+import { applyCameraOverlayToRecipe } from "@agent-screen-studio/renderer";
 import { CAMERA_STYLE_PRESETS, compileTimeline, planCamera, parsePrivacyTrack, PlannerError, type PlannerOptions } from "@agent-screen-studio/planner";
 import type {
   AutoEditOptions,
@@ -138,6 +139,8 @@ export async function verifyMaskMedia(ffprobe: string, mediaPath: string, manife
 }
 
 const RESERVED_FILES = new Set([
+  "camera-layout.json",
+  "media/camera.mov",
   "manifest.json",
   "events.jsonl",
   PRIVACY_TRACK_FILE,
@@ -532,7 +535,8 @@ export async function exportSessionDirectory(
     if (shouldEncode) await verifyMaskMedia(ffprobeBin, mediaAbsPath, manifest, plan.masks);
     timeline = compileExportTimeline(manifest, plan, events, options.editOptions);
     const renderInput = { manifest, plan, timeline, config: options.renderConfig, inputPath: relInputPath, audioTrackIndices };
-    recipe = buildFFmpegRecipe({ ...renderInput, outputPath: relOutputPath });
+    recipe = await applyCameraOverlayToRecipe(buildFFmpegRecipe({ ...renderInput, outputPath: relOutputPath }),
+      timeline, sessionDir, manifest, ffprobeBin);
     scene = buildHyperFramesScene(renderInput);
   } catch (err) {
     if (err instanceof RendererError) {

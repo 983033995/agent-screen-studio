@@ -46,6 +46,12 @@ final class StudioViewModel: ObservableObject {
     @Published var captureSystemCursor: Bool = true
     @Published var recordSystemAudio = false
     @Published var recordMicrophoneID: String?
+    @Published var webcamRecordingEnabled = false
+    @Published var webcamDevices: [StudioWebcamDevice] = []
+    @Published var selectedWebcamDeviceID: String?
+    @Published var webcamRecordingLayout = StudioWebcamLayout.standard
+    @Published var selectedWebcamLayout = StudioWebcamLayout.standard
+    @Published private(set) var selectedSessionHasWebcam = false
     @Published private(set) var interruptedAudio: Set<StudioAudioSource> = []
     let microphoneMeter = StudioMicrophoneMeter()
     @Published var autoFocusOnClick: Bool = true
@@ -103,10 +109,15 @@ final class StudioViewModel: ObservableObject {
     private var pendingReadyContinuations: [CheckedContinuation<ControlRecordStartResult, Error>] = []
     private var pendingStopContinuations: [CheckedContinuation<ControlRecordStopResult, Error>] = []
     private var programmaticExportOverride: (export: Bool, options: StudioExportOptions?)?
+    private var automaticExportTail: Task<Void, Never>?
+    private var lastAutomaticExportID: UUID?
+    private var exportIdleWaiters: [CheckedContinuation<Void, Never>] = []
     private var sessionRefreshGeneration = 0
     private var lastTargetsRefreshUptime: TimeInterval?
     private var lastSessionsRefreshUptime: TimeInterval?
     private var observerBox: NotificationObserverBox?
+    private var webcamLayoutSaveTask: Task<Void, Never>?
+    private var unsavedWebcamLayouts: [String: StudioWebcamLayout] = [:]
 
     init(
         startControlServer: Bool = true,
@@ -230,6 +241,81 @@ final class StudioViewModel: ObservableObject {
     var selectedSession: StudioSessionSummary? {
         guard let selectedSessionId else { return sessions.first }
         return sessions.first(where: { $0.sessionId == selectedSessionId })
+    }
+
+    func refreshWebcamDevices() {
+        guard let executable = runtimePaths.agentCaptureURL else {
+            statusBannerMessage = "未找到摄像头采集组件。"
+            webcamDevices = []
+            return
+        }
+        Task {
+            do {
+                let devices = try await Task.detached(priority: .userInitiated) {
+                    try CaptureBridge.listWebcamDevices(agentCaptureURL: executable)
+                }.value
+                webcamDevices = devices
+                if let selectedWebcamDeviceID,
+                   !devices.contains(where: { $0.id == selectedWebcamDeviceID }) {
+                    self.selectedWebcamDeviceID = nil
+                    statusBannerMessage = "所选摄像头已不可用；请选择已连接设备。"
+                }
+            } catch {
+                webcamDevices = []
+                statusBannerMessage = "读取摄像头列表失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func saveSelectedWebcamLayout() {
+        guard selectedSessionHasWebcam, let session = selectedSession else { return }
+        let sessionDir = session.sessionDir
+        let layout = selectedWebcamLayout
+        unsavedWebcamLayouts[session.sessionId] = layout
+        webcamLayoutSaveTask?.cancel()
+        webcamLayoutSaveTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            do {
+                try layout.save(to: sessionDir)
+                guard let self else { return }
+                if unsavedWebcamLayouts[session.sessionId] == layout {
+                    unsavedWebcamLayouts.removeValue(forKey: session.sessionId)
+                }
+                statusBannerMessage = "已保存摄像头画中画样式。"
+            } catch {
+                self?.lastErrorMessage = "无法保存摄像头样式：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func flushSelectedWebcamLayout() throws {
+        webcamLayoutSaveTask?.cancel()
+        webcamLayoutSaveTask = nil
+        guard selectedSessionHasWebcam, let session = selectedSession,
+              let changed = unsavedWebcamLayouts[session.sessionId] else { return }
+        try changed.save(to: session.sessionDir)
+        unsavedWebcamLayouts.removeValue(forKey: session.sessionId)
+    }
+
+    private func preserveSelectedWebcamLayoutBeforeSwitch() {
+        do { try flushSelectedWebcamLayout() }
+        catch { lastErrorMessage = "无法保存当前会话的摄像头样式：\(error.localizedDescription)" }
+    }
+
+    private func loadWebcamLayout(for session: StudioSessionSummary?) {
+        webcamLayoutSaveTask?.cancel()
+        webcamLayoutSaveTask = nil
+        guard let session else {
+            selectedSessionHasWebcam = false
+            return
+        }
+        let cameraURL = session.sessionDir.appendingPathComponent("media/camera.mov")
+        selectedWebcamLayout = unsavedWebcamLayouts[session.sessionId]
+            ?? StudioWebcamLayout.load(from: session.sessionDir)
+            ?? .standard
+        selectedSessionHasWebcam = session.manifest.cameraTrack?.mediaPath == "media/camera.mov"
+            && FileManager.default.fileExists(atPath: cameraURL.path)
     }
 
     var formattedElapsed: String {
@@ -452,23 +538,29 @@ final class StudioViewModel: ObservableObject {
     }
 
     private func applyLoadedSessions(_ loaded: [StudioSessionSummary]) {
+        preserveSelectedWebcamLayoutBeforeSwitch()
         sessions = loaded
         if let current = selectedSessionId,
            let matched = loaded.first(where: { $0.sessionId == current }) {
             loadPlayer(for: matched)
+            loadWebcamLayout(for: matched)
         } else if let first = loaded.first {
             selectedSessionId = first.sessionId
             loadPlayer(for: first)
+            loadWebcamLayout(for: first)
         } else {
             selectedSessionId = nil
+            loadWebcamLayout(for: nil)
             reviewItemLoad?.cancel()
             player.replaceCurrentItem(with: nil)
         }
     }
 
     func selectSession(_ session: StudioSessionSummary) {
+        preserveSelectedWebcamLayoutBeforeSwitch()
         selectedSessionId = session.sessionId
         previewModeEdited = session.editedVideoURL != nil
+        loadWebcamLayout(for: session)
         loadPlayer(for: session)
     }
 
@@ -555,12 +647,22 @@ final class StudioViewModel: ObservableObject {
                 return
             }
             startRecordingWithOptions(excludeSelf: false, extraExcludeBundleIds: [], maxPixelWidth: 3840,
-                                      regionDisplay: display, region: rect)
+                                      regionDisplay: display, region: rect,
+                                      requestedCameraDeviceID: StudioWebcamCaptureSelection.resolve(
+                                        isProgrammatic: false, requestedProgrammaticDeviceID: nil,
+                                        guiEnabled: webcamRecordingEnabled, guiSelectedDeviceID: selectedWebcamDeviceID),
+                                      cameraLayout: webcamRecordingEnabled ? webcamRecordingLayout : nil)
         }
     }
 
     func startRecording() {
-        startRecordingWithOptions(excludeSelf: false, extraExcludeBundleIds: [], maxPixelWidth: 3840)
+        startRecordingWithOptions(
+            excludeSelf: false, extraExcludeBundleIds: [], maxPixelWidth: 3840,
+            requestedCameraDeviceID: StudioWebcamCaptureSelection.resolve(
+                isProgrammatic: false, requestedProgrammaticDeviceID: nil,
+                guiEnabled: webcamRecordingEnabled, guiSelectedDeviceID: selectedWebcamDeviceID),
+            cameraLayout: webcamRecordingEnabled ? webcamRecordingLayout : nil
+        )
     }
 
     private func startRecordingWithOptions(
@@ -568,11 +670,19 @@ final class StudioViewModel: ObservableObject {
         extraExcludeBundleIds: [String],
         maxPixelWidth: Int,
         regionDisplay: StudioDisplayInfo? = nil, region: CGRect? = nil,
-        requestedAudio: StudioCaptureAudioOptions? = nil
+        requestedAudio: StudioCaptureAudioOptions? = nil,
+        requestedCameraDeviceID: String? = nil,
+        cameraLayout: StudioWebcamLayout? = nil
     ) {
         guard !recordingState.isBusy, !regionPicker.isPresented else { return }
         guard !microphoneMeter.isRunning else {
             lastErrorMessage = "请先结束麦克风电平测试，再开始录制。"
+            return
+        }
+        let cameraDeviceID = requestedCameraDeviceID
+        if cameraLayout != nil && cameraDeviceID == nil {
+            lastErrorMessage = "请先选择摄像头，或关闭摄像头录制。"
+            refreshWebcamDevices()
             return
         }
         lastErrorMessage = nil
@@ -669,8 +779,13 @@ final class StudioViewModel: ObservableObject {
                 fps: captureFPS,
                 hideCursor: !captureSystemCursor,
                 audio: requestedAudio ?? StudioCaptureAudioOptions(system: recordSystemAudio, microphoneID: recordMicrophoneID),
+                cameraDeviceID: cameraDeviceID,
                 onReady: { [weak self] sessionId, _, _ in
                     self?.handleSessionReady(sessionId: sessionId, windowTitle: targetTitle)
+                    if cameraDeviceID != nil {
+                        do { try cameraLayout?.save(to: outDir) }
+                        catch { self?.lastErrorMessage = "录制已开始，但无法保存摄像头样式：\(error.localizedDescription)" }
+                    }
                 },
                 onStopped: { [weak self] _ in
                     self?.handleSessionStopped()
@@ -682,6 +797,14 @@ final class StudioViewModel: ObservableObject {
                     guard let self, activeSessionDir == outDir,
                           recordingState.isRecording else { return }
                     if interrupted { interruptedAudio.insert(source) } else { interruptedAudio.remove(source) }
+                },
+                onCameraWarning: { [weak self] message, interrupted in
+                    guard let self, activeSessionDir == outDir else { return }
+                    if interrupted {
+                        statusBannerMessage = "摄像头中断：\(message)。屏幕录制继续；请停止后检查画中画素材。"
+                    } else {
+                        statusBannerMessage = "摄像头已恢复：\(message)"
+                    }
                 }
             )
             activeController = controller
@@ -785,6 +908,7 @@ final class StudioViewModel: ObservableObject {
         guard let session = selectedSession else { return }
         Task {
             do {
+                try flushSelectedWebcamLayout()
                 let draft = try await StudioClipDraft.loadAsync(from: session.sessionDir, durationMs: Int(clamping: session.manifest.durationMs))
                 _ = try await exportEditorDraft(draft, session: session)
             } catch {
@@ -794,6 +918,7 @@ final class StudioViewModel: ObservableObject {
     }
 
     func exportEditorDraft(_ draft: StudioClipDraft, session: StudioSessionSummary) async throws -> URL {
+        try flushSelectedWebcamLayout()
         let options = try currentExportOptions(sourceRanges: draft.customRanges)
         let result = await runExportReturningResult(for: session.sessionDir, switchToSessionsTab: false,
                                                    optionsOverride: options, draft: draft)
@@ -931,75 +1056,61 @@ final class StudioViewModel: ObservableObject {
             return
         }
 
-        if shouldExport {
-            recordingState = .exporting
-            Task {
-                let exportResponse = await runExportReturningResult(
-                    for: sessionDir,
-                    switchToSessionsTab: true,
-                    optionsOverride: overrideOptions
-                )
+        // An explicit stop-from-control request must be fulfilled by THIS session,
+        // even when the user starts a second recording during the first export.
+        let waiters = pendingStopContinuations
+        pendingStopContinuations.removeAll()
+        let options = Result { try overrideOptions ?? currentExportOptions() }
+        recordingState = .stopping
+        statusBannerMessage = "录制已停止，正在打开已保存的会话"
+        Task {
+            let loaded = await Task.detached(priority: .userInitiated) {
+                StudioSessionLoader.loadSingleSession(at: sessionDir)
+            }.value
+            guard let loaded, FileManager.default.fileExists(atPath: loaded.rawVideoURL.path) else {
                 recordingState = .idle
-                switch exportResponse {
-                case .success(let res):
-                    let loaded = await Task.detached(priority: .userInitiated) {
-                        StudioSessionLoader.loadSingleSession(at: sessionDir)
-                    }.value
-                    let stopResult = ControlRecordStopResult(
-                        ok: true,
-                        sessionId: res.sessionId ?? loaded?.sessionId ?? "",
-                        sessionDir: sessionDir.path,
-                        manifestPath: res.manifestPath ?? sessionDir.appendingPathComponent("manifest.json").path,
-                        cameraPlanPath: res.cameraPlanPath,
-                        timelineProjectPath: res.timelineProjectPath,
-                        encodedVideoPath: res.encodedVideoPath,
-                        durationMs: res.durationMs ?? loaded?.manifest.durationMs ?? 0,
-                        sourceDurationMs: res.sourceDurationMs,
-                        editedDurationMs: res.editedDurationMs,
-                        eventCount: res.eventCount ?? loaded?.eventCount ?? 0,
-                        zoomSegmentCount: res.zoomSegmentCount ?? loaded?.zoomSegmentCount ?? 0
-                    )
-                    self.resolvePendingStops(returning: stopResult)
-                case .failure(let error):
-                    self.resolvePendingStops(throwing: error)
-                }
+                let message = "无法确认原片已保存，请检查会话目录：" + sessionDir.path
+                lastErrorMessage = message
+                waiters.forEach { $0.resume(throwing: CaptureBridgeError.processFailed(message)) }
+                refreshSessions()
+                return
             }
-        } else {
-            recordingState = .stopping
-            Task {
-                await refreshSessionsAsync()
-                let matching = sessions.first(where: { $0.sessionDir == sessionDir })
-                let loaded: StudioSessionSummary?
-                if let matching {
-                    loaded = matching
-                } else {
-                    loaded = await Task.detached(priority: .userInitiated) {
-                        StudioSessionLoader.loadSingleSession(at: sessionDir)
-                    }.value
-                }
-                if let loaded {
-                    selectedSessionId = loaded.sessionId
-                    previewModeEdited = false
-                    loadPlayer(for: loaded)
-                    selectedSection = .sessions
-                }
-                recordingState = .idle
-                statusBannerMessage = "原片录制完成，可在「成片与会话」随时生成自动运镜成片"
-                let stopResult = ControlRecordStopResult(
-                    ok: true,
-                    sessionId: loaded?.sessionId ?? "",
-                    sessionDir: sessionDir.path,
+            sessionRefreshGeneration += 1
+            sessions.removeAll { $0.sessionId == loaded.sessionId }
+            sessions.insert(loaded, at: 0)
+            selectSession(loaded)
+            selectedSection = .sessions
+            recordingState = .idle
+            statusBannerMessage = shouldExport ? "原片已保存，可继续录制；成片将在后台生成" : "原片已保存，可在会话中生成成片"
+            let stopResult: (StudioExportResponse?) -> ControlRecordStopResult = { res in
+                ControlRecordStopResult(ok: true, sessionId: loaded.sessionId, sessionDir: sessionDir.path,
                     manifestPath: sessionDir.appendingPathComponent("manifest.json").path,
-                    cameraPlanPath: nil,
-                    timelineProjectPath: nil,
-                    encodedVideoPath: nil,
-                    durationMs: loaded?.manifest.durationMs ?? 0,
-                    sourceDurationMs: nil,
-                    editedDurationMs: nil,
-                    eventCount: loaded?.eventCount ?? 0,
-                    zoomSegmentCount: loaded?.zoomSegmentCount ?? 0
-                )
-                resolvePendingStops(returning: stopResult)
+                    cameraPlanPath: res?.cameraPlanPath, timelineProjectPath: res?.timelineProjectPath,
+                    encodedVideoPath: res?.encodedVideoPath, durationMs: loaded.manifest.durationMs,
+                    sourceDurationMs: res?.sourceDurationMs, editedDurationMs: res?.editedDurationMs,
+                    eventCount: res?.eventCount ?? loaded.eventCount, zoomSegmentCount: res?.zoomSegmentCount ?? loaded.zoomSegmentCount)
+            }
+            guard shouldExport else {
+                waiters.forEach { $0.resume(returning: stopResult(nil)) }
+                return
+            }
+            let previous = automaticExportTail
+            let jobID = UUID()
+            lastAutomaticExportID = jobID
+            automaticExportTail = Task {
+                await previous?.value
+                defer {
+                    if lastAutomaticExportID == jobID { automaticExportTail = nil; lastAutomaticExportID = nil }
+                }
+                do {
+                    let res = try await runExportReturningResult(for: sessionDir, switchToSessionsTab: false,
+                        optionsOverride: options.get(), backgroundStop: true).get()
+                    waiters.forEach { $0.resume(returning: stopResult(res)) }
+                } catch {
+                    let message = "原片已保存至 " + sessionDir.path + "。成片导出失败，可在会话中重试：" + error.localizedDescription
+                    lastErrorMessage = message
+                    waiters.forEach { $0.resume(throwing: CaptureBridgeError.processFailed(message)) }
+                }
             }
         }
     }
@@ -1018,14 +1129,6 @@ final class StudioViewModel: ObservableObject {
             cont.resume(throwing: error)
         }
         resolvePendingStops(throwing: error)
-    }
-
-    private func resolvePendingStops(returning result: ControlRecordStopResult) {
-        let continuations = pendingStopContinuations
-        pendingStopContinuations.removeAll()
-        for cont in continuations {
-            cont.resume(returning: result)
-        }
     }
 
     private func resolvePendingStops(throwing error: Error) {
@@ -1108,8 +1211,14 @@ final class StudioViewModel: ObservableObject {
         for sessionDir: URL,
         switchToSessionsTab: Bool,
         optionsOverride: StudioExportOptions? = nil,
-        draft: StudioClipDraft? = nil
+        draft: StudioClipDraft? = nil,
+        backgroundStop: Bool = false
     ) async -> Result<StudioExportResponse, Error> {
+        // If a manual export was already running when recording stopped, enqueue
+        // automatic work without delaying the saved-session UI or the next recording.
+        while backgroundStop && isExportingSession {
+            await withCheckedContinuation { exportIdleWaiters.append($0) }
+        }
         guard !isExportingSession else {
             return .failure(CaptureBridgeError.processFailed("另一个导出任务正在进行中"))
         }
@@ -1137,7 +1246,12 @@ final class StudioViewModel: ObservableObject {
 
         isExportingSession = true
         lastErrorMessage = nil
-        defer { isExportingSession = false }
+        defer {
+            isExportingSession = false
+            let waiters = exportIdleWaiters
+            exportIdleWaiters.removeAll()
+            waiters.forEach { $0.resume() }
+        }
 
         do {
             let res = try await StudioMovieExport.render(
@@ -1149,10 +1263,9 @@ final class StudioViewModel: ObservableObject {
             )
             await refreshSessionsAsync()
             if let targetId = res.sessionId,
+               (!backgroundStop || (selectedSessionId == targetId && !recordingState.isBusy)),
                let summary = sessions.first(where: { $0.sessionId == targetId }) {
-                selectedSessionId = summary.sessionId
-                previewModeEdited = true
-                loadPlayer(for: summary)
+                selectSession(summary)
             }
             if switchToSessionsTab {
                 selectedSection = .sessions
@@ -1417,6 +1530,16 @@ final class StudioViewModel: ObservableObject {
         if body.windowId != nil && body.displayId != nil {
             throw ControlArgumentError(message: "windowId and displayId are mutually exclusive")
         }
+        if let cameraDeviceID = body.cameraDeviceID, let alias = body.cameraDeviceId,
+           cameraDeviceID != alias {
+            throw ControlArgumentError(message: "cameraDeviceID and cameraDeviceId disagree")
+        }
+        let requestedCameraDeviceID = StudioWebcamCaptureSelection.resolve(
+            isProgrammatic: true, requestedProgrammaticDeviceID: body.cameraDeviceID ?? body.cameraDeviceId,
+            guiEnabled: webcamRecordingEnabled, guiSelectedDeviceID: selectedWebcamDeviceID)
+        if requestedCameraDeviceID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
+            throw ControlArgumentError(message: "cameraDeviceId must not be empty")
+        }
 
         let resolvedMode: StudioCaptureMode
         if let rawMode = body.captureMode {
@@ -1481,7 +1604,9 @@ final class StudioViewModel: ObservableObject {
                 excludeSelf: body.excludeSelf ?? false,
                 extraExcludeBundleIds: body.excludeBundleIds ?? [],
                 maxPixelWidth: body.maxPixelWidth ?? 3840,
-                requestedAudio: StudioCaptureAudioOptions(system: body.systemAudio ?? false, microphoneID: body.microphoneID)
+                requestedAudio: StudioCaptureAudioOptions(system: body.systemAudio ?? false, microphoneID: body.microphoneID),
+                requestedCameraDeviceID: requestedCameraDeviceID,
+                cameraLayout: requestedCameraDeviceID == nil ? nil : .standard
             )
             if case .idle = recordingState, !pendingReadyContinuations.isEmpty {
                 let pending = pendingReadyContinuations
@@ -1569,6 +1694,8 @@ private struct ControlRecordStartBody: Decodable {
     let captureCursor: Bool?
     let systemAudio: Bool?
     let microphoneID: String?
+    let cameraDeviceID: String?
+    let cameraDeviceId: String?
     let autoFocusOnClick: Bool?
     let autoExportOnStop: Bool?
     let maxZoom: Double?

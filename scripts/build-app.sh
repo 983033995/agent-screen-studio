@@ -141,6 +141,7 @@ info = {
     "NSHighResolutionCapable": True,
     "NSScreenCaptureUsageDescription": "Agent Screen Studio 需要屏幕录制权限以捕获指定应用窗口画面。",
     "NSMicrophoneUsageDescription": "仅在你录制所选麦克风或测试电平时使用麦克风。",
+    "NSCameraUsageDescription": "仅在你选择摄像头录制后采集该设备的视频。",
     "NSAudioCaptureUsageDescription": "仅在你开启系统声音后采集录制目标的声音。",
     "NSAccessibilityUsageDescription": "Agent Screen Studio 需要辅助功能权限以在录制过程中定位界面控件边界。",
 }

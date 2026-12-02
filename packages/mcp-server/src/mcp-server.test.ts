@@ -505,7 +505,7 @@ test("MCP recording audio is opt-in and forwards an explicitly selected micropho
     const defaultStart = await call({ windowId: 101 });
     assert.ok(defaultStart.sessionId);
     const optedInStart = await call({
-      windowId: 101, systemAudio: true, microphone: true, microphoneDeviceId: "device-test-123",
+      windowId: 101, systemAudio: true, microphone: true, microphoneDeviceId: "device-test-123", cameraDeviceId: "camera-test",
     });
     assert.ok(optedInStart.sessionId);
     const starts = fs.readFileSync(logPath, "utf8").trim().split("\n").map((line) => JSON.parse(line))
@@ -513,6 +513,8 @@ test("MCP recording audio is opt-in and forwards an explicitly selected micropho
     assert.equal(starts.length, 2);
     assert.ok(!starts[0].args.includes("--system-audio"));
     assert.ok(!starts[0].args.includes("--microphone"));
+    assert.ok(!starts[0].args.includes("--camera-device"));
+    assert.equal(starts[1].args[starts[1].args.indexOf("--camera-device") + 1], "camera-test");
     assert.ok(starts[1].args.includes("--system-audio"));
     assert.deepEqual(starts[1].args.slice(starts[1].args.indexOf("--microphone")), ["--microphone", "device-test-123"]);
 

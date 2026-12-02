@@ -17,6 +17,7 @@ import { compileAudioTimelineFilters } from "./audio-timeline.js";
 export { RendererError, type RendererErrorCode } from "./errors.js";
 export { CLICK_EFFECT_STYLES, resolveClickEffectStyle } from "./click-effects.js";
 export { buildTimelineProject } from "./timeline.js";
+export { applyCameraOverlayToRecipe, compileCameraOverlayFilters, type CameraOverlayFilters, type CameraOverlayLayoutV1, type CameraOverlayPosition } from "./camera-overlay.js";
 
 export type ExtendedSessionManifest = SessionManifest & {
   durationUs?: number;
@@ -869,7 +870,7 @@ export function buildFFmpegRecipe(input: RenderInput): FFmpegRecipe {
     ...(complex
       ? ["-filter_complex", filterGraph, "-map", "[out]", ...audioEdits.flatMap(({ output }) => ["-map", output])]
       : ["-vf", filterGraph]),
-    ...(audioEdits.length ? ["-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+    ...(audioEdits.length ? ["-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k", "-ar", "48000",
       ...audioEdits.flatMap(({ index }, ordinal) => {
         const source = manifest.audioTracks?.find((track) => track.index === index)?.source;
         return source ? [`-metadata:s:a:${ordinal}`, `handler_name=${source}`] : [];
