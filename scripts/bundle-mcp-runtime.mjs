@@ -130,6 +130,9 @@ function removeInstallOnlyArtifacts(nodeModulesDir) {
   }
   for (const dir of binDirs) fs.rmSync(dir, { recursive: true, force: true });
   fs.rmSync(path.join(nodeModulesDir, ".modules.yaml"), { force: true });
+  // pnpm's deployment-only lockfile records absolute workspace locations.
+  // Dependencies are already installed; the checked-in source lockfile remains authoritative.
+  fs.rmSync(path.join(nodeModulesDir, ".pnpm", "lock.yaml"), { force: true });
 }
 
 function pruneEscapingSymlinks(root) {
@@ -221,7 +224,7 @@ function main() {
 
   try {
     console.log(`[bundle-mcp] deploying locked runtime deps -> ${deployed}`);
-    const deployArgs = ["--filter", "@agent-screen-studio/mcp-server", "deploy", "--prod", "--legacy"];
+    const deployArgs = ["--filter", "@agent-screen-studio/mcp-server", "deploy", "--prod"];
     if (args.offline) deployArgs.push("--offline");
     deployArgs.push(deployed);
     const result = spawnSync(args.pnpm, deployArgs, {

@@ -9,7 +9,7 @@
     <img src="https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" />
     <img src="https://img.shields.io/badge/MCP-Stdio-0F766E?style=flat-square" alt="MCP Stdio" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-5EEAD4?style=flat-square" alt="MIT License" /></a>
-    <a href="https://github.com/983033995/agent-screen-studio/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/Release-v0.1.0-111827?style=flat-square" alt="Release v0.1.0" /></a>
+    <a href="https://github.com/983033995/agent-screen-studio/releases/latest"><img src="https://img.shields.io/github/v/release/983033995/agent-screen-studio?label=Release&amp;style=flat-square" alt="Latest release" /></a>
   </p>
 
   <p>
@@ -139,12 +139,16 @@ flowchart LR
 
 ---
 
+## 下载 macOS 应用
+
+从[最新发布版](https://github.com/983033995/agent-screen-studio/releases/latest)下载名称以 `macOS-arm64.zip` 结尾的文件，解压后将 `AgentScreenStudio.app` 拖入「应用程序」。适用于 Apple Silicon 和 macOS 15 及以上。下载页同时提供 SHA-256 校验文件。当前包使用临时签名，未经 Apple 公证。
+
 ## 从源码构建
 
 ### 环境要求与权限
 
 - **macOS 15+**（Swift 6 / Xcode Command Line Tools）
-- **Node.js 20+** 与 **pnpm 9+**
+- **Node.js 20+** 与 **pnpm 10.27.0**
 - **FFmpeg / ffprobe**（位于 `PATH` 或通过 `FFMPEG_BIN` / `FFPROBE_BIN` 指定）
 - **系统权限**：在「系统设置 → 隐私与安全性」中为运行终端 / MCP 客户端或 `AgentScreenStudio.app` 开启 **屏幕录制** 与 **辅助功能** 权限。
 
@@ -167,6 +171,8 @@ open dist/AgentScreenStudio.app
 更多协议细节与剪辑实测参考：[架构设计](docs/ARCHITECTURE.md) · [会话契约规范](docs/SESSION_SCHEMA.md) · [剪辑调研与性能实测](docs/EDITING_RESEARCH.md)。
 
 ---
+
+[打包与发版流程](docs/RELEASING.md)
 
 ## 路线图
 
