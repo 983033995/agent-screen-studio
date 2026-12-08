@@ -29,6 +29,7 @@ enum AppSelfTest {
             ("export_and_record_bridge_arguments_align_v2_cli_flags", testBridgeArguments),
             ("webcam_layout_persists_export_contract", testWebcamLayoutPersistence),
             ("webcam_preview_reads_fresh_frames_and_cleans_private_directory", testWebcamPreviewFeedLifecycle),
+            ("webcam_preview_safety_warning_hides_and_locks_panel_until_next_session", testWebcamPreviewSafetySuppression),
             ("programmatic_webcam_requires_explicit_camera_device", testProgrammaticWebcamSelection),
             ("clip_draft_persists_ordered_ranges_without_changing_source", testClipDraft),
             ("clip_scrubbing_coalesces_and_preserves_the_final_seek", testClipScrub),
@@ -281,6 +282,38 @@ enum AppSelfTest {
                             "The packaged CLI must accept the app's private preview directory and stop at the deliberately missing window")
         try assertCondition(!cliReply.contains("--camera-preview-dir must"),
                             "The packaged CLI rejected the preview directory before the no-capture window guard")
+    }
+
+    @MainActor
+    private static func testWebcamPreviewSafetySuppression() throws {
+        let dependencies = StudioViewModelDependencies(
+            checkPermissions: { StudioPermissionStatus(screenRecording: false, accessibility: false) },
+            listWindows: { [] },
+            listDisplays: { [] },
+            uptime: { 0 },
+            selfPid: { getpid() }
+        )
+        let model = StudioViewModel(startControlServer: false, observeAppLifecycle: false, dependencies: dependencies)
+        defer { model.stopWebcamLivePreview() }
+
+        _ = try model.prepareWebcamLivePreview()
+        try assertCondition(model.isWebcamPreviewWindowVisible,
+                            "The production preview preparation must show its identifiable panel before capture starts")
+        try assertCondition(!model.canReopenWebcamPreviewWindow,
+                            "The reopen control is unnecessary while the preview panel is visible")
+
+        model.handleCameraPreviewWarning("为避免摄像头预览窗进入录屏，实时预览已关闭。")
+        try assertCondition(model.webcamPreviewFeed.isDisabled && !model.isWebcamPreviewWindowVisible,
+                            "A production preview safety warning must disable its feed and immediately order out the panel")
+        try assertCondition(!model.canReopenWebcamPreviewWindow,
+                            "The menu bar must not offer a way to re-show an unsafe preview panel")
+        model.showWebcamPreviewWindow()
+        try assertCondition(!model.isWebcamPreviewWindowVisible,
+                            "The recorder's show-preview action must remain blocked for the current recording")
+
+        _ = try model.prepareWebcamLivePreview()
+        try assertCondition(model.isWebcamPreviewWindowVisible && !model.webcamPreviewFeed.isDisabled,
+                            "Preparing the next recording must clear the prior safety lock and show a fresh preview")
     }
 
     private static func testProgrammaticWebcamSelection() throws {

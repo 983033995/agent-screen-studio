@@ -278,12 +278,17 @@ final class StudioViewModel: ObservableObject {
 
     var isWebcamPreviewWindowVisible: Bool { webcamPreviewWindow?.isVisible == true }
     var isWebcamLivePreviewActive: Bool { webcamPreviewFeed.isActive }
+    var canReopenWebcamPreviewWindow: Bool {
+        webcamPreviewFeed.isActive && !webcamPreviewFeed.isDisabled && !isWebcamPreviewWindowVisible
+    }
 
     func showWebcamPreviewWindow() {
+        guard webcamPreviewFeed.isActive, !webcamPreviewFeed.isDisabled else { return }
         webcamPreviewWindow?.showBeforeCaptureStarts()
     }
 
-    private func prepareWebcamLivePreview() throws -> URL {
+    // Used by the recorder and by the no-device app self-test.
+    func prepareWebcamLivePreview() throws -> URL {
         let directory = try webcamPreviewFeed.start()
         let window = webcamPreviewWindow ?? StudioCameraLivePreviewWindow(feed: webcamPreviewFeed) { [weak self] in
             self?.webcamRecordingLayout ?? .standard
@@ -295,7 +300,13 @@ final class StudioViewModel: ObservableObject {
         return directory
     }
 
-    private func stopWebcamLivePreview() {
+    func handleCameraPreviewWarning(_ message: String) {
+        webcamPreviewFeed.receivePreviewWarning(message)
+        webcamPreviewWindow?.hide()
+        statusBannerMessage = message
+    }
+
+    func stopWebcamLivePreview() {
         webcamPreviewFeed.stop()
         webcamPreviewWindow?.hide()
     }
@@ -859,8 +870,7 @@ final class StudioViewModel: ObservableObject {
                 },
                 onCameraPreviewWarning: { [weak self] message in
                     guard let self, activeSessionDir == outDir else { return }
-                    webcamPreviewFeed.receivePreviewWarning(message)
-                    statusBannerMessage = message
+                    handleCameraPreviewWarning(message)
                 }
             )
             activeController = controller

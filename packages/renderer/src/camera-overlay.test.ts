@@ -143,6 +143,23 @@ test("camera overlay validates layout ranges and does not create a camera input 
   ), RendererError);
 });
 
+test("a delayed webcam outside a legacy static screen recording leaves the original edit exportable", async () => {
+  const recipe = makeRecipe("media/screen.mp4", "edited.mp4");
+  for (const startOffsetMs of [17, 250]) {
+    const cameraTrack = { mediaPath: "media/camera.mov", startOffsetMs };
+    assert.equal(await applyCameraOverlayToRecipe(recipe, timeline, os.tmpdir(),
+      { ...manifest, durationMs: 17, cameraTrack }, FFPROBE_BIN), recipe);
+    const graph = compileCameraOverlayFilters({
+      timeline: { ...timeline, sourceDurationMs: 17, outputDurationMs: 17, clips: [
+        { ...timeline.clips[0]!, sourceStartMs: 0, sourceEndMs: 17, outputStartMs: 0, outputEndMs: 17 },
+      ] }, track: cameraTrack,
+      layout: { schemaVersion: 1, size: 0.25, cornerRadius: 0, position: "topLeft" },
+      canvasWidth: 640, canvasHeight: 360, fps: 60, cameraInputIndex: 1, cameraAspectRatio: 16/9, cameraDurationMs: 1000,
+    });
+    assert.deepEqual(graph.filters, []);
+  }
+});
+
 test("circle overlay center-crops a non-square camera frame without distorting its content", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "renderer-camera-circle-"));
   const mediaDir = path.join(dir, "media");

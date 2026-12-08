@@ -364,7 +364,7 @@ struct MenuBarControlView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 2)
-                    if !viewModel.isWebcamPreviewWindowVisible {
+                    if viewModel.canReopenWebcamPreviewWindow {
                         Button("显示预览") { viewModel.showWebcamPreviewWindow() }
                             .buttonStyle(.plain)
                             .font(.system(size: 11, weight: .semibold))

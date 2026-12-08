@@ -68,7 +68,7 @@ export function compileCameraOverlayFilters(args: {
   if (!timeline || timeline.schemaVersion !== 1 || !Array.isArray(timeline.clips)) {
     throw new RendererError("INVALID_RENDER_INPUT", "timeline must be a TimelineProjectV1", "timeline");
   }
-  const offset = finite(track?.startOffsetMs, "cameraTrack.startOffsetMs", 0, timeline.sourceDurationMs);
+  const offset = finite(track?.startOffsetMs, "cameraTrack.startOffsetMs", 0, Number.MAX_SAFE_INTEGER);
   if (layout?.schemaVersion !== 1) {
     throw new RendererError("INVALID_RENDER_INPUT", "camera layout schemaVersion must be 1", "layout.schemaVersion");
   }
@@ -176,10 +176,13 @@ export async function applyCameraOverlayToRecipe(
 ): Promise<FFmpegRecipe> {
   if (!manifest.cameraTrack) return recipe;
   const track = manifest.cameraTrack;
-  finite(track.startOffsetMs, "manifest.cameraTrack.startOffsetMs", 0, manifest.durationMs);
+  finite(track.startOffsetMs, "manifest.cameraTrack.startOffsetMs", 0, Number.MAX_SAFE_INTEGER);
   if (track.mediaPath !== "media/camera.mov") {
     throw new RendererError("INVALID_RENDER_INPUT", "cameraTrack.mediaPath must be media/camera.mov", "manifest.cameraTrack.mediaPath");
   }
+  // A legacy static screen recording can end before the first webcam frame.
+  // Preserve the original screen/audio edit; there are no camera pixels to mix.
+  if (track.startOffsetMs >= manifest.durationMs) return recipe;
   let sessionReal: string;
   let cameraReal: string;
   try {
