@@ -268,7 +268,7 @@ struct StudioCameraPlanEditorView: View {
             HStack(spacing: 7) {
                 Label("运镜编辑", systemImage: "viewfinder")
                     .font(.system(size: 11, weight: .semibold))
-                Picker("镜头", selection: Binding(get: { store.selectedID ?? "" }, set: store.select)) {
+                Picker("镜头", selection: Binding(get: { store.selectedID ?? "" }, set: { id in store.select(id) })) {
                     ForEach(store.segments) { segment in Text(segment.reason ?? "手动镜头").tag(segment.id) }
                 }
                 .labelsHidden().frame(maxWidth: 190).disabled(store.segments.isEmpty || !enabled)
