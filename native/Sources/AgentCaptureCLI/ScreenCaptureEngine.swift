@@ -344,6 +344,52 @@ struct AutoAppSwitchTracker: Sendable {
     }
 }
 
+/// Retries the optional stop-time held frame without blocking the capture writer
+/// queue. The queue serializes retries, timeout, and completion so the finish
+/// callback can only run once.
+private final class WriterTailFrameAppendRetry: @unchecked Sendable {
+    private let queue: DispatchQueue
+    private let timeout: DispatchTimeInterval
+    private let append: () -> Bool?
+    private let finish: (Bool) -> Void
+    private var completed = false
+
+    init(
+        queue: DispatchQueue,
+        timeout: DispatchTimeInterval,
+        append: @escaping () -> Bool?,
+        finish: @escaping (Bool) -> Void
+    ) {
+        self.queue = queue
+        self.timeout = timeout
+        self.append = append
+        self.finish = finish
+    }
+
+    func start() {
+        queue.asyncAfter(deadline: .now() + timeout) { [self] in complete(false) }
+        attempt()
+    }
+
+    private func attempt() {
+        guard !completed else { return }
+        switch append() {
+        case .some(true):
+            complete(true)
+        case .some(false):
+            complete(false)
+        case .none:
+            queue.asyncAfter(deadline: .now() + .milliseconds(20)) { [self] in attempt() }
+        }
+    }
+
+    private func complete(_ appended: Bool) {
+        guard !completed else { return }
+        completed = true
+        finish(appended)
+    }
+}
+
 final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     let captureMode: CaptureMode
     let initialWindowInfo: WindowInfo
@@ -363,8 +409,10 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private let audio = CaptureAudioRecorder()
     private var cameraRecorder: CaptureCameraRecorder?
     private var audioTimer: DispatchSourceTimer?
-    // Only held when audio is enabled; ScreenCaptureKit may stop sending new pixels on a static screen.
-    private var lastAudioVideoBuffer: CVPixelBuffer?
+    // Keep the last committed frame so stop can cover a static screen and align
+    // the final video frame with the requested stop time.
+    private var lastCommittedVideoBuffer: CVPixelBuffer?
+    private var stopWriterReadyOverrideForSelfTest: (@Sendable () -> Bool)?
 
     private let writeQueue = DispatchQueue(label: "agent.screen.studio.capture.write")
     private let monitorQueue = DispatchQueue(label: "agent.screen.studio.capture.monitor")
@@ -575,6 +623,15 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             return .failure(.invalidArgument("Display --region coordinates overflow integer bounds (got '\(raw)')"))
         }
         return .success(DisplayCaptureRegion(x: x, y: y, width: width, height: height))
+    }
+
+    static func cameraTrackForScreenDuration(
+        _ candidate: RecordingCameraTrack?,
+        durationMs: Int64
+    ) -> RecordingCameraTrack? {
+        guard let candidate, durationMs > 0, candidate.startOffsetMs >= 0,
+              Int64(candidate.startOffsetMs) < durationMs else { return nil }
+        return candidate
     }
 
     static func resolveDisplayCaptureBounds(
@@ -1578,6 +1635,79 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         }
     }
 
+    func useCameraRecorderForSelfTest(_ recorder: CaptureCameraRecorder) {
+        cameraRecorder = recorder
+    }
+
+    func setStopWriterReadyOverrideForSelfTest(_ handler: (@Sendable () -> Bool)?) {
+        withStateLock {
+            self.stopWriterReadyOverrideForSelfTest = handler
+        }
+    }
+
+    func seedStaticVideoWriterForSelfTest(
+        width: Int,
+        height: Int,
+        firstPTS: CMTime,
+        audioSample: CMSampleBuffer? = nil
+    ) throws {
+        let writer = try AVAssetWriter(outputURL: movieURL, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 1_000_000]
+        ])
+        input.expectsMediaDataInRealTime = true
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+            ]
+        )
+        guard writer.canAdd(input) else { throw CaptureEngineError.captureFailed("Self-test cannot add video writer input") }
+        writer.add(input)
+        if audioSample != nil {
+            try audio.setup(.init(system: true), writer: writer, microphone: nil)
+        }
+        guard writer.startWriting(), writer.status == .writing else {
+            throw writer.error ?? CaptureEngineError.captureFailed("Self-test video writer failed to start")
+        }
+        writer.startSession(atSourceTime: firstPTS)
+        var pixelBuffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            [kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary,
+            &pixelBuffer
+        )
+        guard status == kCVReturnSuccess, let pixelBuffer,
+              adaptor.append(pixelBuffer, withPresentationTime: firstPTS),
+              writer.status == .writing else {
+            writer.cancelWriting()
+            throw writer.error ?? CaptureEngineError.captureFailed("Self-test could not append its static frame")
+        }
+        if let audioSample {
+            _ = audio.append(audioSample, type: .audio, from: firstPTS, now: MonotonicClock.nowNs())
+            guard audio.latestSampleEnd.isNumeric else {
+                writer.cancelWriting()
+                throw CaptureEngineError.captureFailed("Self-test could not append its synthetic system audio sample")
+            }
+        }
+        withStateLock {
+            self.writer = writer
+            self.videoInput = input
+            self.adaptor = adaptor
+            self.lastPTS = firstPTS
+            self.lastCommittedVideoBuffer = pixelBuffer
+        }
+    }
+
     func beginFrameGeometrySnapshot() -> FrameGeometrySnapshot {
         return withStateLock {
             FrameGeometrySnapshot(
@@ -2168,42 +2298,74 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
                     cont.resume()
                     return
                 }
-                if !cancelOnly && writerSnapshot.2 && writerSnapshot.3 > 0 && writer.status == .writing {
-                    if self.audio.isEnabled {
-                        let lastVideo = self.withStateLock { self.lastPTS }
-                        let frameLength = CMTime(value: 1, timescale: CMTimeScale(self.fps))
-                        let audioEnd = self.audio.latestSampleEnd
-                        var videoEnd = lastVideo + frameLength
-                        if stopPTS.isNumeric { videoEnd = max(videoEnd, stopPTS) }
-                        if audioEnd.isNumeric { videoEnd = max(videoEnd, audioEnd) }
-                        let heldFramePTS = videoEnd - frameLength
-                        if heldFramePTS > lastVideo {
-                            guard let buffer = self.lastAudioVideoBuffer,
-                                  let adaptor = self.withStateLock({ self.adaptor }),
-                                  writerSnapshot.1?.isReadyForMoreMediaData == true,
-                                  adaptor.append(buffer, withPresentationTime: heldFramePTS) else {
-                                self.failStartIfPending(CaptureEngineError.captureFailed("Could not extend the last video frame to match recorded audio"))
-                                writer.cancelWriting()
-                                self.lastAudioVideoBuffer = nil
-                                cont.resume()
-                                return
-                            }
-                        }
-                        writer.endSession(atSourceTime: videoEnd)
-                    }
-                    self.lastAudioVideoBuffer = nil
-                    writerSnapshot.1?.markAsFinished()
-                    self.audio.finish()
-                    writer.finishWriting {
-                        cont.resume()
-                    }
-                } else {
-                    self.lastAudioVideoBuffer = nil
+                guard !cancelOnly, writerSnapshot.2, writerSnapshot.3 > 0, writer.status == .writing,
+                      let videoInput = writerSnapshot.1 else {
+                    self.lastCommittedVideoBuffer = nil
                     if writer.status == .writing {
                         writer.cancelWriting()
                     }
                     cont.resume()
+                    return
                 }
+
+                let lastVideo = self.withStateLock { self.lastPTS }
+                let frameLength = CMTime(value: 1, timescale: CMTimeScale(self.fps))
+                let minimumVideoEnd = lastVideo + frameLength
+                var requestedVideoEnd = minimumVideoEnd
+                // Always close the video timeline at stop, even if audio is disabled.
+                // ScreenCaptureKit may deliver only one frame for a static screen.
+                if stopPTS.isNumeric { requestedVideoEnd = max(requestedVideoEnd, stopPTS) }
+                let audioEnd = self.audio.latestSampleEnd
+                if audioEnd.isNumeric { requestedVideoEnd = max(requestedVideoEnd, audioEnd) }
+                let heldFramePTS = requestedVideoEnd - frameLength
+                let needsHeldFrame = heldFramePTS > lastVideo
+                let buffer = self.lastCommittedVideoBuffer
+                let adaptor = self.withStateLock { self.adaptor }
+                let readinessOverride = self.withStateLock { self.stopWriterReadyOverrideForSelfTest }
+
+                let finish = { (videoEnd: CMTime) in
+                    self.lastCommittedVideoBuffer = nil
+                    writer.endSession(atSourceTime: videoEnd)
+                    videoInput.markAsFinished()
+                    self.audio.finish()
+                    writer.finishWriting { cont.resume() }
+                }
+                guard needsHeldFrame else {
+                    finish(requestedVideoEnd)
+                    return
+                }
+                guard let buffer, let adaptor else {
+                    // Keep the already-written video intact. Stop can still report a
+                    // playable movie whose duration is based on its actual samples.
+                    finish(requestedVideoEnd)
+                    return
+                }
+
+                let retry = WriterTailFrameAppendRetry(
+                    queue: self.writeQueue,
+                    timeout: .seconds(1),
+                    append: {
+                        let ready = videoInput.isReadyForMoreMediaData && (readinessOverride?() ?? true)
+                        guard ready else { return nil }
+                        if adaptor.append(buffer, withPresentationTime: heldFramePTS) {
+                            return true
+                        }
+                        return writer.status == .writing ? nil : false
+                    },
+                    finish: { _ in
+                        // A transient or persistent encoder backpressure must never
+                        // cancel the already-written screen movie. endSession keeps the
+                        // real audio/stop end, while manifest duration is measured from
+                        // the finalized video track.
+                        guard writer.status == .writing else {
+                            self.lastCommittedVideoBuffer = nil
+                            cont.resume()
+                            return
+                        }
+                        finish(requestedVideoEnd)
+                    }
+                )
+                retry.start()
             }
         }
     }
@@ -2274,12 +2436,12 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             )
         }
 
-        let cameraTrack: RecordingCameraTrack?
+        let candidateCameraTrack: RecordingCameraTrack?
         if snapshot.started, !shouldCancelOnly, stopStreamError == nil {
-            cameraTrack = await cameraRecorder?.stop(screenFirstPTS: snapshot.firstPTS)
+            candidateCameraTrack = await cameraRecorder?.stop(screenFirstPTS: snapshot.firstPTS)
         } else {
             cameraRecorder?.cancel()
-            cameraTrack = nil
+            candidateCameraTrack = nil
         }
 
         if let unresolved = snapshot.unresolvedReason {
@@ -2332,6 +2494,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             }
         }
         let durationMs = max(1, (durationUs + 999) / 1000)
+        let cameraTrack = Self.cameraTrackForScreenDuration(candidateCameraTrack, durationMs: durationMs)
 
         let anchor = snapshot.anchor == 0 ? MonotonicClock.nowNs() : snapshot.anchor
         let iso = ISO8601DateFormatter().string(from: Date())
@@ -2625,7 +2788,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
                 failStartIfPending(err)
                 return
             }
-            if audio.isEnabled { lastAudioVideoBuffer = bufferToAppend }
+            lastCommittedVideoBuffer = bufferToAppend
             cameraRecorder?.anchorToScreenFirstFrame(pts)
 
             withStateLock {
@@ -2661,7 +2824,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         guard let check else { return }
         let framePtsUs = geomSnapshot.firstPTS.map { MonotonicClock.framePtsUs(framePTS: pts, firstPTS: $0) } ?? 0
         if adaptor.append(bufferToAppend, withPresentationTime: pts) {
-            if audio.isEnabled { lastAudioVideoBuffer = bufferToAppend }
+            lastCommittedVideoBuffer = bufferToAppend
             commitAppendedFrameGeometry(
                 pts: pts,
                 framePtsUs: framePtsUs,
