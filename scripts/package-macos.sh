@@ -19,7 +19,7 @@ app="$unpacked/AgentScreenStudio.app/Contents"
 test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")" = "$version"
 test "$(/usr/libexec/PlistBuddy -c 'Print :ASSBuildCommit' "$app/Info.plist")" = "$(git rev-parse HEAD)"
 for binary in "$app/MacOS/AgentScreenStudio" "$app"/Helpers/{agent-capture,node,ffmpeg,ffprobe}; do
-  /usr/bin/lipo -verify_arch "$arch" "$binary"
+  /usr/bin/lipo "$binary" -verify_arch "$arch"
 done
 bash scripts/verify-app-bundle.sh "$unpacked/AgentScreenStudio.app" </dev/null
 (cd "$work" && shasum -a 256 "$name" > "$name.sha256")
