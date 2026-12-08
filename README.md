@@ -9,7 +9,7 @@
     <img src="https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" />
     <img src="https://img.shields.io/badge/MCP-Stdio-0F766E?style=flat-square" alt="MCP Stdio" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-5EEAD4?style=flat-square" alt="MIT License" /></a>
-    <a href="https://github.com/983033995/agent-screen-studio/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/Release-v0.1.0-111827?style=flat-square" alt="Release v0.1.0" /></a>
+    <a href="https://github.com/983033995/agent-screen-studio/releases/latest"><img src="https://img.shields.io/github/v/release/983033995/agent-screen-studio?label=Release&amp;style=flat-square" alt="Latest release" /></a>
   </p>
 
   <p>
@@ -137,12 +137,16 @@ Open **Agent Screen Studio → Settings → MCP Setup** and click **Copy JSON** 
 
 ---
 
+## Download the macOS app
+
+Get the `macOS-arm64.zip` archive from the [latest release](https://github.com/983033995/agent-screen-studio/releases/latest), extract it, and move `AgentScreenStudio.app` to Applications. The binary runs on Apple Silicon with macOS 15 or later. A SHA-256 checksum is included on the release page. The app is ad-hoc signed and is not notarized by Apple.
+
 ## Build from Source
 
 ### Prerequisites
 
 - **macOS 15+** (Apple Silicon or Intel, Swift 6 / Xcode Command Line Tools)
-- **Node.js 20+** and **pnpm 9+**
+- **Node.js 20+** and **pnpm 10.27.0**
 - **FFmpeg / ffprobe** in `PATH` (or via `FFMPEG_BIN` / `FFPROBE_BIN`)
 - **macOS Permissions**: Enable **Screen Recording** and **Accessibility** in *System Settings → Privacy & Security* for your terminal/MCP host or `AgentScreenStudio.app`.
 

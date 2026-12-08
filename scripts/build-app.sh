@@ -121,10 +121,19 @@ printf 'APPL????' > "$STAGING_CONTENTS/PkgInfo"
 
 echo "[build-app] 5/6 Writing portable Info.plist (no build-machine paths)..."
 python3 - "$STAGING_CONTENTS/Info.plist" <<'PY'
+import json
 import plistlib
+import re
+import subprocess
 import sys
 
 plist_path = sys.argv[1]
+with open("package.json") as f:
+    version = json.load(f)["version"]
+if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version):
+    raise SystemExit("Expected a numeric major.minor.patch application version in package.json")
+commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+build = subprocess.check_output(["git", "rev-list", "--count", "HEAD"], text=True).strip()
 
 info = {
     "CFBundleDevelopmentRegion": "zh_CN",
@@ -135,8 +144,9 @@ info = {
     "CFBundleInfoDictionaryVersion": "6.0",
     "CFBundleName": "Agent Screen Studio",
     "CFBundlePackageType": "APPL",
-    "CFBundleShortVersionString": "0.1.0",
-    "CFBundleVersion": "1",
+    "CFBundleShortVersionString": version,
+    "CFBundleVersion": build,
+    "ASSBuildCommit": commit,
     "LSMinimumSystemVersion": "15.0",
     "NSHighResolutionCapable": True,
     "NSScreenCaptureUsageDescription": "Agent Screen Studio 需要屏幕录制权限以捕获指定应用窗口画面。",
