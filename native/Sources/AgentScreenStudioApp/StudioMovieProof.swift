@@ -13,6 +13,14 @@ final class StudioMovieProof: Identifiable, Sendable {
         try await Task.detached(priority: .userInitiated) { try StudioMovieProof(renderedMovie: url) }.value
     }
 
+    // Only the result crosses into the view's main actor; AVAssetTrack is not
+    // Sendable on the macOS 15 SDK used by CI.
+    func containsPlayableVideo() async throws -> Bool {
+        let asset = AVURLAsset(url: url)
+        guard try await asset.load(.isPlayable) else { return false }
+        return !(try await asset.loadTracks(withMediaType: .video)).isEmpty
+    }
+
     init(renderedMovie: URL) throws {
         let fm = FileManager.default
         directory = fm.temporaryDirectory.appendingPathComponent("studio-proof-\(id.uuidString)", isDirectory: true)
@@ -67,13 +75,12 @@ struct StudioMovieProofView: View {
         .task(id: proof.id) {
             playback.playable = false
             playback.message = nil
-            let asset = AVURLAsset(url: proof.url)
             do {
-                guard try await asset.load(.isPlayable), !(try await asset.loadTracks(withMediaType: .video)).isEmpty else {
+                guard try await proof.containsPlayableVideo() else {
                     throw CaptureBridgeError.processFailed("无法播放本次导出的成片。")
                 }
                 try Task.checkCancellation()
-                playback.player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
+                playback.player.replaceCurrentItem(with: AVPlayerItem(url: proof.url))
                 playback.playable = true
             } catch is CancellationError {
                 return
