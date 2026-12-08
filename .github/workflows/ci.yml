@@ -20,6 +20,10 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Install media tools for the export tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
       - run: pnpm build:ts
       - run: pnpm test
 
