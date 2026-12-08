@@ -166,6 +166,8 @@ pnpm build:app
 open dist/AgentScreenStudio.app
 ```
 
+[Release process](docs/RELEASING.md)
+
 For architectural contracts and performance benchmarks, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/SESSION_SCHEMA.md](docs/SESSION_SCHEMA.md), and [docs/EDITING_RESEARCH.md](docs/EDITING_RESEARCH.md).
 
 ---

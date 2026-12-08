@@ -172,6 +172,8 @@ open dist/AgentScreenStudio.app
 
 ---
 
+[打包与发版流程](docs/RELEASING.md)
+
 ## 路线图
 
 - [x] **M0**：项目骨架、统一 `Session Bundle` 协议、原生 Swift 采集/AX/驱动 CLI、运镜规划器与 Stdio MCP Server
