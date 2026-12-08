@@ -610,7 +610,7 @@ struct StudioClipTimelineView: View {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(isSelected ? StudioClipPalette.clipSelectedFill : StudioClipPalette.clipFill)
 
-            if !filmstripLoader.frames.isEmpty {
+            if rawVideoURL != nil && !filmstripLoader.frames.isEmpty {
                 filmstripSlice(clip: clip, durationMs: max(1, store.draft.durationMs), blockWidth: blockWidth)
                     .frame(width: blockWidth, height: videoLaneHeight - 4)
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))

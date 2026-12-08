@@ -9,12 +9,31 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { fileURLToPath } from "node:url";
 import { RendererError } from "@agent-screen-studio/renderer";
+import { applyEditorCameraPlanOverride } from "./export-session.js";
 import {
   ExportSessionError,
   createAgentScreenStudioServer,
   exportSessionDirectory,
   toToolErrorResult,
 } from "./index.js";
+
+test("edited camera plan replaces only zoom segments in the fresh export plan", () => {
+  const fresh = {
+    schemaVersion: 1 as const, sessionId: "s", durationMs: 5000, fps: 30,
+    zoomSegments: [{ id: "new-auto", startMs: 0, endMs: 500, reason: "auto", triggerActionIds: [], points: [] }],
+    cursorTrack: [], masks: [],
+  };
+  const edited = [{ id: "manual-left", startMs: 100, endMs: 900, reason: "manual", triggerActionIds: [], points: [] }];
+  const saved = { ...fresh, editorCameraPlanOverride: true, zoomSegments: edited };
+  const result = applyEditorCameraPlanOverride(fresh, saved);
+  assert.deepEqual(result.zoomSegments, edited);
+  assert.deepEqual(result.cursorTrack, fresh.cursorTrack);
+  assert.deepEqual(result.masks, fresh.masks);
+  assert.equal((result as typeof result & { editorCameraPlanOverride?: boolean }).editorCameraPlanOverride, true);
+  assert.deepEqual(applyEditorCameraPlanOverride(fresh, { zoomSegments: edited }), fresh);
+  assert.throws(() => applyEditorCameraPlanOverride(fresh, { editorCameraPlanOverride: true }), ExportSessionError);
+  assert.throws(() => applyEditorCameraPlanOverride(fresh, { ...saved, sessionId: "other" }), ExportSessionError);
+});
 
 function createFakeAgentCaptureScript(dir: string): string {
   const scriptPath = path.join(dir, "fake-agent-capture.mjs");
@@ -99,6 +118,7 @@ if (cmd === "inspect-ax") {
 }
 
 if (cmd === "record") {
+  appendLog({ cmd: "record-start", args });
   const displayId = argVal("--display-id");
   const windowId = displayId === undefined ? Number(argVal("--window-id")) : 0;
   const outDir = argVal("--out");
@@ -456,8 +476,54 @@ test("MCP display mode lists displays, refuses input and exports the shared time
     assert.equal(camera.zoomSegments[0].points[1].interpolation, "step");
     const recipe = JSON.parse(fs.readFileSync(stopped.ffmpegRecipePath as string, "utf8"));
     assert.match(recipe.filterGraph, /zoompan=.*trim=start_frame=12:end_frame=120.*geq=/);
+    camera.editorCameraPlanOverride = true;
+    camera.zoomSegments = [];
+    fs.writeFileSync(stopped.cameraPlanPath as string, JSON.stringify(camera));
+    const replanned = await call("stop_and_plan", { sessionId });
+    const reopened = JSON.parse(fs.readFileSync(replanned.cameraPlanPath as string, "utf8"));
+    assert.deepEqual(reopened.zoomSegments, [], "MCP must retain the user's removal of the automatic camera move");
+    assert.equal(reopened.editorCameraPlanOverride, true);
   } finally {
     await close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("MCP recording audio is opt-in and forwards an explicitly selected microphone", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-audio-input-"));
+  const logPath = path.join(dir, "capture.log");
+  const oldLog = process.env.FAKE_CAPTURE_LOG;
+  process.env.FAKE_CAPTURE_LOG = logPath;
+  const { client, close } = await connectTestClient({
+    agentCaptureBin: createFakeAgentCaptureScript(dir), sessionsRoot: path.join(dir, "sessions"), log: () => {},
+  });
+  const call = async (args: Record<string, unknown>) => {
+    const reply = await client.callTool({ name: "start_recording", arguments: args });
+    return parseToolText(reply as never);
+  };
+  try {
+    const defaultStart = await call({ windowId: 101 });
+    assert.ok(defaultStart.sessionId);
+    const optedInStart = await call({
+      windowId: 101, systemAudio: true, microphone: true, microphoneDeviceId: "device-test-123", cameraDeviceId: "camera-test",
+    });
+    assert.ok(optedInStart.sessionId);
+    const starts = fs.readFileSync(logPath, "utf8").trim().split("\n").map((line) => JSON.parse(line))
+      .filter((entry: { cmd?: string }) => entry.cmd === "record-start") as Array<{ args: string[] }>;
+    assert.equal(starts.length, 2);
+    assert.ok(!starts[0].args.includes("--system-audio"));
+    assert.ok(!starts[0].args.includes("--microphone"));
+    assert.ok(!starts[0].args.includes("--camera-device"));
+    assert.equal(starts[1].args[starts[1].args.indexOf("--camera-device") + 1], "camera-test");
+    assert.ok(starts[1].args.includes("--system-audio"));
+    assert.deepEqual(starts[1].args.slice(starts[1].args.indexOf("--microphone")), ["--microphone", "device-test-123"]);
+
+    assert.equal((await call({ windowId: 101, microphone: true })).code, "INVALID_ARGUMENT");
+    assert.equal((await call({ windowId: 101, microphoneDeviceId: "device-test-123" })).code, "INVALID_ARGUMENT");
+  } finally {
+    await close();
+    if (oldLog === undefined) delete process.env.FAKE_CAPTURE_LOG;
+    else process.env.FAKE_CAPTURE_LOG = oldLog;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -4,8 +4,10 @@ import SwiftUI
 
 @MainActor
 private final class ClipEditorPopoverState: ObservableObject {
+    @Published var movieProof: StudioMovieProof?
     @Published var showMoreToolsPopover = false
     @Published var showSpeedPopover = false
+    @Published var showPrivacy = false
     @Published var showColorPopover = false
     @Published var showTransitionPopover = false
 }
@@ -20,8 +22,11 @@ struct StudioClipEditorView: View {
     var onUnsavedChangesChanged: ((Bool) -> Void)? = nil
     var onActiveZoomSegmentChanged: ((StudioZoomSegment?) -> Void)? = nil
     var onRevealInFinder: (() -> Void)? = nil
+    var mutedAudioSources: Set<StudioAudioSource>
+    var audioControls: (() -> StudioReviewAudioControls)?
 
     @StateObject private var store = StudioClipEditorStore()
+    @StateObject private var cameraEditor: StudioCameraPlanEditorStore
     @StateObject private var popoverState = ClipEditorPopoverState()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -34,7 +39,9 @@ struct StudioClipEditorView: View {
         onCancelClose: (() -> Void)? = nil,
         onUnsavedChangesChanged: ((Bool) -> Void)? = nil,
         onActiveZoomSegmentChanged: ((StudioZoomSegment?) -> Void)? = nil,
-        onRevealInFinder: (() -> Void)? = nil
+        onRevealInFinder: (() -> Void)? = nil,
+        mutedAudioSources: Set<StudioAudioSource> = [],
+        audioControls: (() -> StudioReviewAudioControls)? = nil
     ) {
         self.session = session
         self.closeRequest = closeRequest
@@ -45,6 +52,9 @@ struct StudioClipEditorView: View {
         self.onUnsavedChangesChanged = onUnsavedChangesChanged
         self.onActiveZoomSegmentChanged = onActiveZoomSegmentChanged
         self.onRevealInFinder = onRevealInFinder
+        self.mutedAudioSources = mutedAudioSources
+        self.audioControls = audioControls
+        _cameraEditor = StateObject(wrappedValue: StudioCameraPlanEditorStore(session: session))
     }
 
     private var sessionTaskKey: String {
@@ -52,7 +62,19 @@ struct StudioClipEditorView: View {
     }
 
     private var zoomSegments: [StudioZoomSegment] {
-        session.cameraPlan?.zoomSegments ?? []
+        cameraEditor.segments
+    }
+
+    private var hasUnsavedChanges: Bool { store.hasUnsavedChanges || cameraEditor.isDirty }
+
+    private var cameraSourceMs: Int {
+        store.previewStitched
+            ? store.draft.mapOutputToSourceMs(Int(store.positionOutputMs.rounded()))
+            : Int(store.positionSourceMs.rounded())
+    }
+
+    private var cameraSample: StudioCameraSample {
+        cameraEditor.cameraSample(at: cameraSourceMs)
     }
 
     private var currentActiveZoomSegment: StudioZoomSegment? {
@@ -75,10 +97,12 @@ struct StudioClipEditorView: View {
 
                 editroomClipInspectorBar
 
+                StudioCameraPlanEditorView(store: cameraEditor, playheadMs: cameraSourceMs, enabled: store.canEditDraft)
+
                 StudioClipTimelineView(
                     store: store,
                     zoomSegments: zoomSegments,
-                    rawVideoURL: session.rawVideoURL,
+                    rawVideoURL: store.permitsRawFrames && store.session?.id == session.id ? session.rawVideoURL : nil,
                     onSelectZoomSegment: { seg in
                         onActiveZoomSegmentChanged?(seg)
                     }
@@ -96,20 +120,37 @@ struct StudioClipEditorView: View {
                 unsavedDraftModalOverlay
             }
         }
+        .sheet(isPresented: $popoverState.showPrivacy) {
+            if let track = store.privacyTrack {
+                StudioPrivacyTrackEditor(track: track, duration: Int(session.manifest.durationMs)) { updated in
+                    try store.savePrivacy(updated, replacing: track)
+                    onSave()
+                }
+            }
+        }
         .task(id: sessionTaskKey) {
-            store.loadSession(session)
-            onUnsavedChangesChanged?(false)
+            store.loadSession(session, mutedAudioSources: mutedAudioSources)
+            onUnsavedChangesChanged?(hasUnsavedChanges)
             onActiveZoomSegmentChanged?(zoomSegments.first)
         }
         .onDisappear {
             store.teardown()
             onUnsavedChangesChanged?(false)
         }
+        .sheet(item: $popoverState.movieProof) { proof in
+            StudioMovieProofView(proof: proof, sessionDir: session.sessionDir)
+        }
         .onChange(of: closeRequest) { _, _ in
             requestClose()
         }
-        .onChange(of: store.hasUnsavedChanges) { _, dirty in
-            onUnsavedChangesChanged?(dirty)
+        .onChange(of: mutedAudioSources) { _, muted in
+            store.setMutedAudioSources(muted)
+        }
+        .onChange(of: store.hasUnsavedChanges) { _, _ in
+            onUnsavedChangesChanged?(hasUnsavedChanges)
+        }
+        .onChange(of: cameraEditor.isDirty) { _, _ in
+            onUnsavedChangesChanged?(hasUnsavedChanges)
         }
         .onChange(of: store.positionSourceMs) { _, _ in
             onActiveZoomSegmentChanged?(currentActiveZoomSegment ?? zoomSegments.first)
@@ -145,6 +186,8 @@ struct StudioClipEditorView: View {
 
             Spacer()
 
+            Button { popoverState.showPrivacy = true } label: { Label("脱敏轨", systemImage: "eye.slash") }
+                .disabled(!store.canEditDraft || store.privacyTrack == nil)
             Picker(
                 "预览模式",
                 selection: Binding(
@@ -161,8 +204,13 @@ struct StudioClipEditorView: View {
             .disabled(store.loadedMedia == nil || store.isExportingMP4)
             .accessibilityLabel("剪辑预览模式")
 
+            audioControls?()
+                .disabled(store.isExportingMP4)
+
             Button {
-                store.exportEditedMP4(render: renderMovie, onSaveDraft: onSave)
+                store.exportEditedMP4(render: renderMovieWithCameraEdits, onSaveDraft: onSave, onRendered: { proof in
+                    popoverState.movieProof = proof
+                })
             } label: {
                 if store.isExportingMP4 {
                     HStack(spacing: 5) {
@@ -171,16 +219,16 @@ struct StudioClipEditorView: View {
                             .monospacedDigit()
                     }
                 } else {
-                    Label("导出成片", systemImage: "film.stack")
+                    Label("导出并审片", systemImage: "film.stack")
                 }
             }
             .buttonStyle(StudioPrimaryActionButtonStyle(tone: .secondaryDark, compact: true))
-            .disabled(!store.canEditDraft || store.loadedMedia == nil || store.mediaError != nil)
-            .help("按当前预览的序列、倍速、调色、转场与对齐音轨直接导出 MP4")
+            .disabled(!store.canEditDraft || store.loadedMedia == nil || store.privacyReadError != nil || store.privacyProblem != nil)
+            .help("用当前草稿导出 MP4，直接检查最终画面与声音，可保存完全相同的副本")
             .accessibilityLabel("导出剪辑成片 MP4")
 
             Button {
-                store.saveDraft(onSave: onSave)
+                saveAllDrafts()
             } label: {
                 if store.isSaving {
                     HStack(spacing: 5) {
@@ -191,11 +239,11 @@ struct StudioClipEditorView: View {
                     Text("保存草稿")
                 }
             }
-            .buttonStyle(StudioPrimaryActionButtonStyle(tone: store.hasUnsavedChanges ? .blue : .secondary, compact: true))
-            .disabled(!store.hasUnsavedChanges || !store.canEditDraft)
+            .buttonStyle(StudioPrimaryActionButtonStyle(tone: hasUnsavedChanges ? .blue : .secondary, compact: true))
+            .disabled(!hasUnsavedChanges || !store.canEditDraft)
             .keyboardShortcut("s", modifiers: .command)
             .accessibilityLabel("保存剪辑草稿")
-            .help("保存保留的片段与精剪效果 (⌘S)")
+            .help("保存剪辑与运镜修改 (⌘S)")
 
             Button("完成") {
                 requestClose()
@@ -212,7 +260,7 @@ struct StudioClipEditorView: View {
 
     private func requestClose() {
         guard !store.isSaving, !store.isExportingMP4 else { return }
-        if store.hasUnsavedChanges {
+        if hasUnsavedChanges {
             store.showUnsavedCloseAlert = true
         } else {
             onClose()
@@ -224,9 +272,31 @@ struct StudioClipEditorView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(StudioStageColors.videoCanvas)
 
-            VideoPlayer(player: store.player)
+            if store.permitsRawFrames, store.session?.id == session.id {
+                GeometryReader { geometry in
+                    let factor = cameraSample.scale
+                    let limit = (factor - 1) / 2
+                    let dx = min(limit, max(-limit, (0.5 - cameraSample.x) * factor))
+                    let dy = min(limit, max(-limit, (0.5 - cameraSample.y) * factor))
+                    VideoPlayer(player: store.player)
+                        .scaleEffect(factor)
+                        .offset(x: dx * geometry.size.width, y: dy * geometry.size.height)
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                        .clipped()
+                        .opacity(store.mediaError == nil ? 1 : 0.18)
+                        .simultaneousGesture(DragGesture(minimumDistance: 2).modifiers(.option).onEnded { drag in
+                            guard store.canEditDraft, cameraEditor.selectedSegment != nil,
+                                  geometry.size.width > 0, geometry.size.height > 0 else { return }
+                            let x = 0.5 + (drag.location.x / geometry.size.width - 0.5 - dx) / factor
+                            let y = 0.5 + (drag.location.y / geometry.size.height - 0.5 - dy) / factor
+                            cameraEditor.setSelectedFocus(x: min(1, max(0, x)), y: min(1, max(0, y)), at: cameraSourceMs)
+                        })
+                        .help("按住 Option 在画面上拖动，松开时设置所选镜头的焦点")
+                }
+                .aspectRatio(CGFloat(session.manifest.sourceWidth) / CGFloat(max(1, session.manifest.sourceHeight)), contentMode: .fit)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .opacity(store.mediaError == nil ? 1 : 0.18)
+            }
 
             if store.previewStitched, let activeClip = store.activeTargetClip,
                (activeClip.hasSpeedChange || !activeClip.colorGrade.isIdentity) {
@@ -417,10 +487,7 @@ struct StudioClipEditorView: View {
 
                     Button("保存并返回") {
                         store.showUnsavedCloseAlert = false
-                        store.saveDraft {
-                            onSave()
-                            onClose()
-                        }
+                        saveAllDrafts { onClose() }
                     }
                     .buttonStyle(StudioPrimaryActionButtonStyle(tone: .blue, compact: true))
                 }
@@ -1102,7 +1169,7 @@ struct StudioClipEditorView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(!store.canEditDraft || store.loadedMedia == nil || store.mediaError != nil)
+                .disabled(!store.canEditDraft || store.loadedMedia == nil || store.privacyReadError != nil || store.privacyProblem != nil)
 
                 Button("还原全部原片") {
                     store.resetToFullSource()
@@ -1124,7 +1191,30 @@ struct StudioClipEditorView: View {
         panel.nameFieldStringValue = "\(session.sessionId)-clip-edited.mp4"
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let url = panel.url {
-            store.exportEditedMP4(to: url, render: renderMovie, onSaveDraft: onSave)
+            store.exportEditedMP4(to: url, render: renderMovieWithCameraEdits, onSaveDraft: onSave)
+        }
+    }
+
+    private func renderMovieWithCameraEdits(_ draft: StudioClipDraft) async throws -> URL {
+        try cameraEditor.save()
+        return try await renderMovie(draft)
+    }
+
+    private func saveAllDrafts(onSaved: @escaping () -> Void = {}) {
+        do {
+            try cameraEditor.save()
+        } catch {
+            cameraEditor.errorMessage = "保存运镜失败：\(error.localizedDescription)"
+            return
+        }
+        if store.hasUnsavedChanges {
+            store.saveDraft {
+                onSave()
+                onSaved()
+            }
+        } else {
+            onSave()
+            onSaved()
         }
     }
 

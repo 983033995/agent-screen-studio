@@ -276,13 +276,17 @@ export function createAgentScreenStudioServer(
     "start_recording",
     {
       description:
-        "Start recording exactly one window or display. Input actions are available only in window mode.",
+        "Start recording exactly one window or display. Audio is off by default; opt in with systemAudio and/or microphone. microphone=true requires a device ID from list-microphones as microphoneDeviceId. Input actions are available only in window mode.",
       inputSchema: {
         windowId: z.number().int().positive().max(0xffffffff).optional(),
         displayId: z.number().int().positive().max(0xffffffff).optional(),
         fps: z.number().int().min(1).max(120).optional(),
         allowInput: z.boolean().optional(),
         hideCursor: z.boolean().optional(),
+        systemAudio: z.boolean().optional(),
+        microphone: z.boolean().optional(),
+        microphoneDeviceId: z.string().min(1).optional(),
+        cameraDeviceId: z.string().min(1).optional().describe("Optional camera ID from agent-capture list-cameras --json. Camera recording is off unless selected."),
       },
     },
     async (args) =>
@@ -293,6 +297,10 @@ export function createAgentScreenStudioServer(
           fps: args.fps ?? 60,
           allowInput: args.allowInput ?? false,
           hideCursor: args.hideCursor ?? true,
+          systemAudio: args.systemAudio ?? false,
+          microphone: args.microphone ?? false,
+          microphoneDeviceId: args.microphoneDeviceId,
+          cameraDeviceId: args.cameraDeviceId,
         })
       )
   );
@@ -383,6 +391,7 @@ export function createAgentScreenStudioServer(
         }).optional(),
         outputs: z
           .object({
+            mutedAudioSources: z.array(z.enum(["system", "microphone"])).max(2).optional(),
             renderConfig: z
               .object({
                 width: z.number().int().positive().optional(),

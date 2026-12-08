@@ -39,35 +39,37 @@ final class StudioSessionThumbnailLoader: ObservableObject {
     }
 
     func thumbnail(for session: StudioSessionSummary) -> NSImage? {
-        thumbnails[session.sessionId]
+        session.blocksUnverifiedPlayback ? nil : thumbnails[session.id]
     }
 
     func ensureLoaded(for sessions: [StudioSessionSummary]) {
-        let validIds = Set(sessions.map(\.sessionId))
+        let validIds = Set(sessions.filter { !$0.blocksUnverifiedPlayback }.map(\.id))
+        thumbnails = thumbnails.filter { validIds.contains($0.key) }
         for (id, task) in inFlightTasks where !validIds.contains(id) {
             task.cancel()
             inFlightTasks.removeValue(forKey: id)
         }
 
         for session in sessions {
-            if thumbnails[session.sessionId] != nil || inFlightTasks[session.sessionId] != nil {
+            if thumbnails[session.id] != nil || inFlightTasks[session.id] != nil {
                 continue
             }
             guard let url = session.preferredPlaybackURL else { continue }
-            let sessionId = session.sessionId
+            let sessionId = session.id
             let durationMs = max(0, Int(session.manifest.durationMs))
 
             inFlightTasks[sessionId] = Task { [weak self] in
                 let cgImage = await Self.generateThumbnail(url: url, durationMs: durationMs)
-                guard let self else { return }
+                guard let self, !Task.isCancelled else { return }
                 self.inFlightTasks.removeValue(forKey: sessionId)
-                guard !Task.isCancelled, let cgImage else { return }
-                self.thumbnails[sessionId] = NSImage(
-                    cgImage: cgImage,
-                    size: NSSize(width: cgImage.width, height: cgImage.height)
-                )
+                if let cgImage { self.cacheThumbnail(cgImage, for: session) }
             }
         }
+    }
+
+    func cacheThumbnail(_ image: CGImage, for session: StudioSessionSummary) {
+        guard !session.blocksUnverifiedPlayback else { return }
+        thumbnails[session.id] = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
     }
 
     private final class CancellableThumbnailGeneratorBox: @unchecked Sendable {
@@ -500,6 +502,8 @@ struct MainStudioView: View {
                     displaySourceList
                 }
 
+                webcamRecordSetup
+
                 Rectangle()
                     .fill(palette.hairline)
                     .frame(height: 1)
@@ -513,6 +517,60 @@ struct MainStudioView: View {
                 recorderPermissionFooter
             }
             .padding(12)
+        }
+    }
+
+    private var webcamRecordSetup: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 7) {
+                Image(systemName: "video")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.designBlueInk)
+                Toggle("摄像头", isOn: $viewModel.webcamRecordingEnabled)
+                    .toggleStyle(.switch)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .disabled(viewModel.recordingState.isBusy)
+                Spacer(minLength: 0)
+                Button {
+                    viewModel.refreshWebcamDevices()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(palette.textSecondary)
+                }
+                .buttonStyle(.plain)
+                .help("刷新摄像头设备")
+                .accessibilityLabel("刷新摄像头设备")
+            }
+            HStack(spacing: 6) {
+                Picker("摄像头设备", selection: $viewModel.selectedWebcamDeviceID) {
+                    Text("选择摄像头…").tag(Optional<String>.none)
+                    ForEach(viewModel.webcamDevices) { device in
+                        Text(device.name).tag(Optional(device.id))
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .disabled(!viewModel.webcamRecordingEnabled || viewModel.recordingState.isBusy)
+            }
+            if viewModel.webcamDevices.isEmpty {
+                Text("未检测到设备；插入后刷新。摄像头默认关闭。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(palette.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if viewModel.webcamRecordingEnabled {
+                Text("摄像头只在录制开始后启动。样式在右侧「运镜」中调整。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(palette.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.elevatedWell))
+        .onAppear { viewModel.refreshWebcamDevices() }
+        .onChange(of: viewModel.webcamRecordingEnabled) { _, enabled in
+            if enabled && viewModel.webcamDevices.isEmpty { viewModel.refreshWebcamDevices() }
         }
     }
 
@@ -740,6 +798,7 @@ struct MainStudioView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             recordingControlIsland
+            StudioAudioInterruptionText(sources: viewModel.interruptedAudio)
         }
     }
 
@@ -851,6 +910,9 @@ struct MainStudioView: View {
                 .disabled(viewModel.recordingState.isBusy || targetMissing)
                 .opacity(targetMissing ? 0.45 : 1.0)
                 .help("开始录制所选目标 (⌘R)")
+
+                StudioRecordingAudioControls(viewModel: viewModel)
+                    .controlSize(.small)
 
                 Rectangle().fill(palette.pillDivider).frame(width: 1, height: 16)
 
@@ -1091,12 +1153,9 @@ struct MainStudioView: View {
                 viewModel.revealSessionInFinder(session)
             }
             Button("另存为 MP4...") {
-                if viewModel.selectedSession?.sessionId != session.sessionId {
-                    selectSessionWithUnsavedGuard(session)
-                }
-                viewModel.saveEditedVideoAs()
+                viewModel.saveEditedVideoAs(session)
             }
-            .disabled(session.preferredPlaybackURL == nil)
+            .disabled(session.editedCopyURL == nil)
         }
     }
 
@@ -1139,6 +1198,7 @@ struct MainStudioView: View {
                     closeRequest: uiState.closeEditorRequest,
                     renderMovie: { try await viewModel.exportEditorDraft($0, session: session) },
                     onSave: {
+                        viewModel.refreshSessions()
                         viewModel.statusBannerMessage = "时间轴草稿已保存。点击「导出成片」更新 MP4。"
                     },
                     onClose: {
@@ -1155,7 +1215,9 @@ struct MainStudioView: View {
                     },
                     onRevealInFinder: {
                         viewModel.revealSessionInFinder(session)
-                    }
+                    },
+                    mutedAudioSources: viewModel.reviewMutedAudio[session.sessionDir] ?? [],
+                    audioControls: { StudioReviewAudioControls(viewModel: viewModel, session: session, inEditor: true) }
                 )
                 .id(session.sessionId)
             } else {
@@ -1207,6 +1269,13 @@ struct MainStudioView: View {
                 .opacity(session.editedVideoURL == nil ? 0.55 : 1.0)
             }
 
+            if session.missingRequestedCameraTrack {
+                Label("这次录制启用了摄像头，但会话中没有可用的人像轨道。屏幕原片已保留。", systemImage: "video.slash")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
             ZStack {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(Color.black)
@@ -1219,7 +1288,7 @@ struct MainStudioView: View {
                         Image(systemName: "film.stack")
                             .font(.title2)
                             .foregroundStyle(StudioDesign.darkTextMuted)
-                        Text("未找到可播放的视频文件")
+                        Text(session.blocksUnverifiedPlayback ? "脱敏保护：进入剪辑检查遮罩或导出成片" : "未找到可播放的视频文件")
                             .font(.system(size: 12.5))
                             .foregroundStyle(StudioDesign.darkTextSecondary)
                     }
@@ -1274,6 +1343,8 @@ struct MainStudioView: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(palette.textPrimary)
                 .disabled(session.editedVideoURL == nil)
+
+                StudioReviewAudioControls(viewModel: viewModel, session: session)
 
                 Button("进入剪辑") {
                     enterClipEditor(for: session)
@@ -1419,12 +1490,12 @@ struct MainStudioView: View {
                         Spacer()
                         Button("另存副本…") {
                             uiState.exportOverlay = .none
-                            viewModel.saveEditedVideoAs()
+                            if let session = viewModel.selectedSession { viewModel.saveEditedVideoAs(session) }
                         }
                         .buttonStyle(.borderless)
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(palette.designBlueInk)
-                        .disabled(viewModel.selectedSession?.preferredPlaybackURL == nil)
+                        .disabled(viewModel.selectedSession?.editedCopyURL == nil)
                     }
 
                     if uiState.clipEditorHasUnsavedChanges {

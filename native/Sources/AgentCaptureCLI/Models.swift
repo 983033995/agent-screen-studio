@@ -5,6 +5,7 @@ import Foundation
 struct PermissionStatus: Codable, Sendable {
     let screenRecording: Bool
     let accessibility: Bool
+    let microphone: Bool
 }
 
 struct RectBox: Codable, Equatable, Sendable {
@@ -12,6 +13,21 @@ struct RectBox: Codable, Equatable, Sendable {
     let y: Double
     let w: Double
     let h: Double
+}
+
+/// Optional post-recording sidecar; capture does not write or modify this file.
+struct PrivacyTrackV1: Codable, Sendable {
+    struct Mask: Codable, Sendable {
+        let id: String
+        let startMs: Int
+        let endMs: Int
+        let bbox: RectBox
+    }
+
+    let schemaVersion: Int
+    let sessionId: String
+    let capturedMaskSeqs: [Int]
+    let masks: [Mask]
 }
 
 struct Point2D: Codable, Equatable, Sendable {
@@ -62,6 +78,43 @@ struct GeometryEpochInfo: Codable, Equatable, Sendable {
     let scaleFactor: Double
 }
 
+enum RecordingAudioSource: String, Codable, Sendable {
+    case system
+    case microphone
+}
+
+struct RecordingAudioTrack: Codable, Sendable {
+    let source: RecordingAudioSource
+    let index: Int
+}
+
+struct RecordingCameraTrack: Codable, Sendable {
+    let mediaPath: String
+    let startOffsetMs: Int
+}
+
+struct RecordCameraWarningMessage: Encodable, Sendable {
+    let type = "camera_warning"
+    let message: String
+    let interrupted: Bool
+}
+
+struct RecordCameraPreviewWarningMessage: Encodable, Sendable {
+    let type = "camera_preview_warning"
+    let message: String
+}
+
+enum RecordAudioStatus: String, Codable, Sendable {
+    case interrupted
+    case resumed
+}
+
+struct RecordAudioWarningMessage: Encodable, Sendable {
+    let type = "audio_warning"
+    let source: RecordingAudioSource
+    let status: RecordAudioStatus
+}
+
 struct SessionManifest: Codable, Sendable {
     let schemaVersion: Int
     let sessionId: String
@@ -77,6 +130,8 @@ struct SessionManifest: Codable, Sendable {
     let window: WindowInfo
     let showsCursor: Bool
     let mediaPath: String
+    let audioTracks: [RecordingAudioTrack]?
+    let cameraTrack: RecordingCameraTrack?
     let eventsPath: String
     let geometryEpochs: [GeometryEpochInfo]?
     let captureMode: CaptureMode?
@@ -102,7 +157,9 @@ struct SessionManifest: Codable, Sendable {
         geometryEpochs: [GeometryEpochInfo]?,
         captureMode: CaptureMode? = nil,
         display: DisplayInfo? = nil,
-        excludedBundleIds: [String]? = nil
+        excludedBundleIds: [String]? = nil,
+        audioTracks: [RecordingAudioTrack]? = nil,
+        cameraTrack: RecordingCameraTrack? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.sessionId = sessionId
@@ -118,6 +175,8 @@ struct SessionManifest: Codable, Sendable {
         self.window = window
         self.showsCursor = showsCursor
         self.mediaPath = mediaPath
+        self.audioTracks = audioTracks
+        self.cameraTrack = cameraTrack
         self.eventsPath = eventsPath
         self.geometryEpochs = geometryEpochs
         self.captureMode = captureMode

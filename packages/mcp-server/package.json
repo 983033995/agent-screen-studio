@@ -24,6 +24,6 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test dist/mcp-server.test.js dist/audio-export.test.js"
+    "test": "node --test dist/mcp-server.test.js dist/audio-export.test.js dist/privacy-track.test.js"
   }
 }

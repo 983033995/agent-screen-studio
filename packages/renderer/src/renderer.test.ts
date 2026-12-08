@@ -100,7 +100,7 @@ test("buildFFmpegRecipe generates drawbox, zoompan, pad and safe args array", ()
   assert.equal(recipe.schemaVersion, 1);
   assert.equal(recipe.expectedFrameCount, 60);
   assert.equal(recipe.outputPath, "screen-edited.mp4");
-  assert.ok(recipe.filterGraph.includes("setpts=PTS-STARTPTS,fps=30"));
+  assert.match(recipe.filterGraph, /setpts=PTS-STARTPTS,drawbox=.*?,fps=30,zoompan=/);
   assert.ok(recipe.filterGraph.includes("drawbox=x=64:y=36:w=160:h=36:color=#1c1c1e:t=fill:enable='between(t,0.000,2.000)'"));
   assert.ok(recipe.filterGraph.includes("zoompan=z='"));
   assert.ok(recipe.filterGraph.includes(":d=1:s=640x360:fps=30"));
@@ -108,6 +108,20 @@ test("buildFFmpegRecipe generates drawbox, zoompan, pad and safe args array", ()
   assert.ok(recipe.args.includes("-movflags"));
   assert.ok(recipe.args.includes("+faststart"));
   assert.equal(recipe.args[recipe.args.length - 1], "screen-edited.mp4");
+});
+
+test("audio exports select the fast AAC encoder to avoid long stalls on sparse input", () => {
+  const recipe = buildFFmpegRecipe({
+    manifest: makeManifest({ audioTracks: [{ source: "microphone", index: 0 }] }),
+    plan: makePlan(),
+    config: { width: 640, height: 360, fps: 30 },
+    audioTrackIndices: [0],
+  });
+
+  const coderFlag = recipe.args.indexOf("-aac_coder");
+  assert.ok(coderFlag >= 0, "audio export must select an explicit AAC coder");
+  assert.equal(recipe.args[coderFlag + 1], "fast");
+  assert.ok(recipe.args.includes("[aout]"), "audio export must retain the timeline-mapped stream");
 });
 
 test("computeMaskSourceRectPx rounds outward to fully cover fractional edge pixels", () => {

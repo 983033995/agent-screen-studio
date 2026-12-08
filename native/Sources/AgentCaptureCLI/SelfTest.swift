@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreImage
 import CoreMedia
 import CoreVideo
@@ -8,6 +9,40 @@ struct SelfTestCaseResult: Codable, Sendable {
     let name: String
     let passed: Bool
     let detail: String?
+}
+
+private final class CameraPreviewSampleCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored = 0
+
+    func increment() {
+        lock.lock()
+        stored += 1
+        lock.unlock()
+    }
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+}
+
+private final class StopWriterReadinessSequence: @unchecked Sendable {
+    private let lock = NSLock()
+    private let values: [Bool]
+    private var index = 0
+
+    init(_ values: [Bool]) { self.values = values }
+
+    func next() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !values.isEmpty else { return true }
+        let value = values[min(index, values.count - 1)]
+        index += 1
+        return value
+    }
 }
 
 struct SelfTestReport: Codable, Sendable {
@@ -34,6 +69,23 @@ private final class CapturedFatalState: @unchecked Sendable {
     }
 }
 
+private final class CameraGateWinnerState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var winner = false
+
+    func set(_ value: Bool) {
+        lock.lock()
+        winner = value
+        lock.unlock()
+    }
+
+    func get() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return winner
+    }
+}
+
 enum SelfTester {
     private struct AssertionFailure: Error {
         let message: String
@@ -43,6 +95,291 @@ enum SelfTester {
         if !condition {
             throw AssertionFailure(message: message)
         }
+    }
+
+    private static func testAudioCliFlags() throws {
+        for target in [["--window-id", "10"], ["--display-id", "1"],
+                       ["--display-id", "1", "--region", "0,0,200,200"]] {
+            let base = target + ["--out", "/tmp/s"]
+            for (flags, expected) in [
+                ([], CaptureAudioOptions()),
+                (["--system-audio"], CaptureAudioOptions(system: true)),
+                (["--microphone", "device"], CaptureAudioOptions(microphoneID: "device")),
+                (["--microphone", "device", "--system-audio"], CaptureAudioOptions(system: true, microphoneID: "device")),
+            ] {
+                let options = try parseRecordCliArgs(base + flags).get()
+                try expect(options.audio == expected, "Audio flags must stay independent in each target mode")
+            }
+            if case .success = parseRecordCliArgs(base + ["--microphone", "--system-audio"]) {
+                throw AssertionFailure(message: "Missing device must not consume the system audio flag")
+            }
+        }
+    }
+
+    private static func testAudioInterruption() throws {
+        var microphone = CaptureAudioRecorder.Delivery()
+        var system = CaptureAudioRecorder.Delivery()
+        let threshold = CaptureAudioRecorder.interruptionNs
+        try expect(microphone.check(at: threshold * 2) == nil, "Waiting for first sample is handled by the start deadline")
+        try expect(microphone.didAppend(at: 10) == nil && system.didAppend(at: 20) == nil, "Initial samples are not recoveries")
+        try expect(microphone.check(at: threshold + 9) == nil, "Do not warn before the threshold")
+        try expect(microphone.check(at: threshold + 10) == .interrupted, "Warn when the source stops delivering samples")
+        try expect(system.check(at: threshold + 10) == nil, "One source's failure must not affect the other source")
+        try expect(microphone.check(at: threshold + 11) == nil, "Warn just once per interruption")
+        try expect(microphone.didAppend(at: threshold + 12) == .resumed, "Only a successful append clears the warning")
+        try expect(microphone.didAppend(at: threshold + 13) == nil, "Do not repeat recovery")
+        try expect(microphone.check(at: 2 * threshold + 13) == .interrupted, "Detect a later interruption again")
+    }
+
+    private static func testCameraCliOptionAndSyncOffset() throws {
+        let base = ["--window-id", "10", "--out", "/tmp/s"]
+        let defaults = try parseRecordCliArgs(base).get()
+        try expect(defaults.cameraDeviceID == nil, "Camera capture must remain off by default")
+        let selected = try parseRecordCliArgs(base + ["--camera-device", "camera-1"]).get()
+        try expect(selected.cameraDeviceID == "camera-1", "Explicit camera device ID must be preserved")
+        if case .success = parseRecordCliArgs(base + ["--camera-device", "--system-audio"]) {
+            throw AssertionFailure(message: "A missing camera ID must not consume the next option")
+        }
+        if case .success = parseRecordCliArgs(base + ["--camera-device", "camera-1", "--camera-device", "camera-2"]) {
+            throw AssertionFailure(message: "Duplicate camera device IDs must be rejected")
+        }
+
+        let screenPTS = CMTime(value: 100, timescale: 100)
+        try expect(CaptureCameraTimeline.isAtOrAfterScreenAnchor(cameraPTS: screenPTS, screenPTS: screenPTS),
+                   "A camera sample exactly at the screen anchor is writable")
+        try expect(!CaptureCameraTimeline.isAtOrAfterScreenAnchor(
+            cameraPTS: CMTime(value: 99, timescale: 100), screenPTS: screenPTS
+        ), "Camera preroll before the screen anchor must be dropped")
+        try expect(!CaptureCameraTimeline.isAtOrAfterScreenAnchor(cameraPTS: screenPTS, screenPTS: nil),
+                   "Camera samples received before the screen anchor must be preview-only")
+        try expect(CaptureCameraTimeline.offsetMs(cameraPTS: CMTime(value: 225, timescale: 100), screenPTS: screenPTS) == 1_250,
+                   "Camera offset must use the source clock delta in milliseconds")
+        try expect(CaptureCameraTimeline.offsetMs(cameraPTS: screenPTS, screenPTS: screenPTS) == 0,
+                   "The first video frame maps to exactly zero")
+        try expect(CaptureCameraTimeline.offsetMs(cameraPTS: CMTime(value: 99, timescale: 100), screenPTS: screenPTS) == nil,
+                   "A pre-anchor camera frame cannot create a track with a negative start")
+        try expect(CaptureCameraTimeline.hostTime(cameraPTS: .invalid, synchronizationClock: CMClockGetHostTimeClock()) == nil,
+                   "Invalid camera timestamps must not enter the host clock timeline")
+        let hostClock = CMClockGetHostTimeClock()
+        let now = CMClockGetTime(hostClock)
+        try expect(CaptureCameraTimeline.hostTime(cameraPTS: now, synchronizationClock: hostClock) == now,
+                   "Camera timestamps already on the host clock remain unchanged")
+        try expect(CaptureCameraFormatPolicy.selectedPixelFormat(from: [
+            kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        ]) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                   "Use the preferred compatible bi-planar format")
+        try expect(CaptureCameraFormatPolicy.selectedPixelFormat(from: [kCVPixelFormatType_32BGRA]) == kCVPixelFormatType_32BGRA,
+                   "Fall back to a supported RGB camera format")
+        try expect(CaptureCameraFormatPolicy.selectedPixelFormat(from: [0x12345678]) == nil,
+                   "Leave output format negotiation to AVFoundation when no preferred format is available")
+        try expect(CaptureCameraRecoveryPolicy.delaySeconds(after: 1) == 0.5 &&
+                   CaptureCameraRecoveryPolicy.delaySeconds(after: 2) == 1.0 &&
+                   CaptureCameraRecoveryPolicy.delaySeconds(after: 3) == 2.0 &&
+                   CaptureCameraRecoveryPolicy.delaySeconds(after: 4) == nil,
+                   "Automatic recovery must be bounded with exponential delays")
+    }
+
+    private static func makeCameraSample(at pts: CMTime) throws -> CMSampleBuffer {
+        let width = 64
+        let height = 48
+        var pixelBuffer: CVPixelBuffer?
+        let attributes = [kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()] as CFDictionary
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attributes, &pixelBuffer
+        )
+        guard status == kCVReturnSuccess, let pixelBuffer,
+              CVPixelBufferLockBaseAddress(pixelBuffer, []) == kCVReturnSuccess,
+              let base = CVPixelBufferGetBaseAddress(pixelBuffer)?.assumingMemoryBound(to: UInt8.self) else {
+            throw AssertionFailure(message: "Could not allocate and lock synthetic camera pixels")
+        }
+        for row in 0..<height {
+            for column in 0..<width {
+                let offset = row * CVPixelBufferGetBytesPerRow(pixelBuffer) + column * 4
+                base[offset] = 0x40
+                base[offset + 1] = 0x80
+                base[offset + 2] = 0xD0
+                base[offset + 3] = 0xFF
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+
+        var format: CMVideoFormatDescription?
+        guard CMVideoFormatDescriptionCreateForImageBuffer(
+            allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &format
+        ) == noErr, let format else {
+            throw AssertionFailure(message: "Could not create synthetic camera format")
+        }
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 30),
+            presentationTimeStamp: pts,
+            decodeTimeStamp: .invalid
+        )
+        var sample: CMSampleBuffer?
+        guard CMSampleBufferCreateReadyWithImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixelBuffer,
+            formatDescription: format,
+            sampleTiming: &timing,
+            sampleBufferOut: &sample
+        ) == noErr, let sample else {
+            throw AssertionFailure(message: "Could not create synthetic camera sample buffer")
+        }
+        return sample
+    }
+
+    private static func testCameraRecorderSyntheticSampleAndMovie() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ass-camera-writer-selftest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let output = root.appendingPathComponent("camera.mov")
+        let previewCount = CameraPreviewSampleCount()
+        let hostClock = CMClockGetHostTimeClock()
+        let recorder = CaptureCameraRecorder(
+            testOutputURL: output,
+            synchronizationClock: hostClock,
+            onPreviewSample: { _ in previewCount.increment() },
+            warning: { _ in }
+        )
+        let screenAnchor = CMClockGetTime(hostClock)
+        recorder.anchorToScreenFirstFrame(screenAnchor)
+
+        let preroll = try makeCameraSample(at: CMTimeSubtract(screenAnchor, CMTime(value: 1, timescale: 30)))
+        await recorder.appendSyntheticSampleForSelfTest(preroll)
+        try expect(previewCount.value == 0, "Pre-anchor pixels must not be published as recorded live video")
+        try expect(!FileManager.default.fileExists(atPath: output.path), "Preroll must not create a camera movie")
+
+        for index in 0..<12 {
+            let pts = CMTimeAdd(screenAnchor, CMTime(value: Int64(index), timescale: 30))
+            await recorder.appendSyntheticSampleForSelfTest(try makeCameraSample(at: pts))
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let track = await recorder.stop(screenFirstPTS: screenAnchor, timeout: 4)
+        try expect(track?.mediaPath == "media/camera.mov", "Accepted synthetic frames must produce cameraTrack")
+        try expect(track?.startOffsetMs == 0, "The first accepted video frame must align to the screen anchor")
+        try expect(previewCount.value > 0, "The live preview callback must run only after a writer append")
+        let asset = AVURLAsset(url: output)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        let duration = try await asset.load(.duration)
+        try expect(tracks.count == 1 && duration.seconds > 0.1, "The production writer must produce a readable camera.mov")
+    }
+
+    private static func testCameraStopDeadlineResolvesBeforeHungQueueAndOnlyOnce() async throws {
+        let queue = DispatchQueue(label: "agent.capture.camera.finish-gate-self-test")
+        queue.suspend()
+        let lateAttemptWon = CameraGateWinnerState()
+        let lateTrack = RecordingCameraTrack(mediaPath: "media/camera.mov", startOffsetMs: 0)
+        let result = await withCheckedContinuation { (continuation: CheckedContinuation<RecordingCameraTrack?, Never>) in
+            let gate = CameraFinishGate(continuation)
+            queue.async {
+                lateAttemptWon.set(gate.resolve(lateTrack))
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(30)) {
+                _ = gate.resolve(nil)
+                queue.resume()
+            }
+        }
+        try expect(result == nil, "The camera deadline must resume with no track before hung queue cleanup")
+        await withCheckedContinuation { done in queue.async { done.resume() } }
+        try expect(!lateAttemptWon.get(), "A late finish must not publish a camera track after timeout won")
+    }
+
+    private static func testStaticScreenStopTailAndWriterBackpressure() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ass-screen-writer-stop-selftest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func record(
+            _ name: String,
+            readiness: StopWriterReadinessSequence?,
+            withAudio: Bool = false, withCamera: Bool = false
+        ) async throws -> (manifest: SessionManifest, videoDuration: Double, audioDuration: Double?) {
+            let dir = root.appendingPathComponent(name, isDirectory: true)
+            let win = WindowInfo(
+                windowId: 1, pid: 1, appName: "Synthetic", bundleId: "test.synthetic",
+                title: name, bounds: RectBox(x: 0, y: 0, w: 64, h: 48), isOnScreen: true, layer: 0
+            )
+            let engine = try ScreenCaptureEngine(windowInfo: win, outDir: dir, fps: 30, showsCursor: false)
+            let hostNow = CMClockGetTime(CMClockGetHostTimeClock())
+            let firstPTS = CMTimeSubtract(hostNow, CMTime(value: 3, timescale: 10))
+            engine.seedSessionForSelfTest(
+                anchorNs: MonotonicClock.nowNs() - 300_000_000,
+                firstPTS: firstPTS,
+                sourceWidth: 64,
+                sourceHeight: 48,
+                scaleFactor: 1
+            )
+            let audioSample = try withAudio ? StopAudioFixture.sample(at: firstPTS) : nil
+            try engine.seedStaticVideoWriterForSelfTest(
+                width: 64, height: 48, firstPTS: firstPTS, audioSample: audioSample
+            )
+            engine.setStreamStopOverrideForSelfTest {}
+            if let readiness {
+                engine.setStopWriterReadyOverrideForSelfTest { readiness.next() }
+            }
+            if withCamera {
+                let recorder = CaptureCameraRecorder(testOutputURL: dir.appendingPathComponent("media/camera.mov"),
+                                                    synchronizationClock: CMClockGetHostTimeClock(), warning: { _ in })
+                engine.useCameraRecorderForSelfTest(recorder)
+                recorder.anchorToScreenFirstFrame(firstPTS)
+                for index in 0..<3 {
+                    let pts = firstPTS + CMTime(value: 250, timescale: 1000) + CMTime(value: Int64(index), timescale: 30)
+                    await recorder.appendSyntheticSampleForSelfTest(try makeCameraSample(at: pts))
+                    try await Task.sleep(for: .milliseconds(16))
+                }
+            }
+            let stopped = try await engine.stop()
+            if withCamera {
+                let persisted = try JSONDecoder().decode(SessionManifest.self, from: Data(contentsOf: URL(fileURLWithPath: stopped.manifestPath)))
+                try expect(persisted.cameraTrack?.startOffsetMs == 250 && persisted.durationMs > 250,
+                           "The delayed webcam must overlap the saved static screen")
+                let cameraVideos = try await AVURLAsset(url: dir.appendingPathComponent("media/camera.mov")).loadTracks(withMediaType: .video)
+                try expect(cameraVideos.count == 1, "The persisted independent webcam track must open")
+            }
+            guard let video = try await AVURLAsset(url: dir.appendingPathComponent("media/screen.mov"))
+                .loadTracks(withMediaType: .video).first else {
+                throw AssertionFailure(message: "Static-screen stop must preserve a readable video track")
+            }
+            let asset = AVURLAsset(url: dir.appendingPathComponent("media/screen.mov"))
+            let duration = CMTimeGetSeconds(try await video.load(.timeRange).duration)
+            let audioTrack = try await asset.loadTracks(withMediaType: .audio).first
+            let audioDuration: Double?
+            if let audioTrack {
+                audioDuration = CMTimeGetSeconds(try await audioTrack.load(.timeRange).duration)
+            } else {
+                audioDuration = nil
+            }
+            return (stopped.manifest, duration, audioDuration)
+        }
+
+        let staticScreen = try await record("static-no-audio", readiness: nil, withCamera: true)
+        try expect(staticScreen.videoDuration > 0.25,
+                   "A static screen without audio must be held through stop; expected >250ms, got \(staticScreen.videoDuration)s")
+        try expect(staticScreen.manifest.durationMs >= 250,
+                   "The manifest must use the held static-screen video duration")
+
+        let transient = try await record("transient-backpressure", readiness: StopWriterReadinessSequence([false, false, false, true]), withAudio: true)
+        try expect(transient.videoDuration > 0.25 && transient.manifest.durationMs >= 250,
+                   "A temporarily busy video input must retry its held frame and preserve stop-time duration")
+        try expect((transient.audioDuration ?? 0) >= 0.20,
+                   "The synthetic AAC track must remain present after temporary video backpressure")
+
+        let persistent = try await record("persistent-backpressure", readiness: StopWriterReadinessSequence([false]), withAudio: true)
+        try expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("persistent-backpressure/manifest.json").path),
+                   "Persistent stop-time backpressure must not cancel the already-written recording")
+        try expect(persistent.videoDuration > 0 && persistent.manifest.durationMs > 0,
+                   "Persistent backpressure must still finalize the existing video sample and truthful duration")
+        try expect((persistent.audioDuration ?? 0) >= 0.20,
+                   "Persistent video backpressure must preserve the already-written synthetic AAC track")
+        try expect(abs(Int64((persistent.videoDuration * 1000).rounded()) - persistent.manifest.durationMs) <= 1,
+                   "The manifest duration must match the finalized video track after backpressure fallback")
+
+        try expect(ScreenCaptureEngine.cameraTrackForScreenDuration(
+            RecordingCameraTrack(mediaPath: "media/camera.mov", startOffsetMs: Int(clamping: persistent.manifest.durationMs)),
+            durationMs: persistent.manifest.durationMs
+        ) == nil, "A camera track beginning after the finalized screen video must not be referenced by the manifest")
     }
 
     static func runAll() async -> SelfTestReport {
@@ -64,6 +401,9 @@ enum SelfTester {
             ("display_coord_normalization_and_negative_secondary_clipping", testDisplayCoordNormalizationAndNegativeClipping),
             ("display_max_pixel_width_scaling_and_scale_factor", testDisplayMaxPixelWidthScaling),
             ("display_cli_arg_parsing_and_mutual_exclusion", testDisplayCliArgParsing),
+            ("audio_cli_flags_are_explicit_and_independent", testAudioCliFlags),
+            ("camera_capture_is_opt_in_and_uses_screen_clock_offset", testCameraCliOptionAndSyncOffset),
+            ("audio_interruption_emits_once_then_resumes", testAudioInterruption),
             ("display_mode_geometry_and_auto_app_switch_debounce", testDisplayGeometryAndAutoAppSwitchDebounce),
             ("display_region_cli_parsing_and_bounds_validation", testDisplayRegionCliParsingAndBoundsValidation),
             ("display_region_source_rect_dimensions_focus_and_metadata", testDisplayRegionSourceRectDimensionsFocusAndMetadata),
@@ -71,6 +411,10 @@ enum SelfTester {
         ]
 
         let asyncCases: [(String, () async throws -> Void)] = [
+            ("camera_preview_publisher_synthetic_sample_no_device", CameraPreviewPublisherSelfTest.run),
+            ("camera_recorder_synthetic_sample_anchor_preview_and_movie", testCameraRecorderSyntheticSampleAndMovie),
+            ("static_screen_stop_extends_and_writer_backpressure_preserves_movie", testStaticScreenStopTailAndWriterBackpressure),
+            ("camera_stop_deadline_precedes_hung_queue_and_resolves_once", testCameraStopDeadlineResolvesBeforeHungQueueAndOnlyOnce),
             ("pending_geometry_blocks_input_until_frame_commits", testPendingGeometryUntilFrameCommits),
             ("interleaved_stale_frame_preserves_newer_pending_geometry", testInterleavedStaleFramePreservesPending),
             ("stale_sampled_frame_before_pending_observation_is_rejected", testStaleSampledFrameBeforePendingRejected),

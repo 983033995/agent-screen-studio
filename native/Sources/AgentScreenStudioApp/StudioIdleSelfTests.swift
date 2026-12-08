@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -85,6 +86,9 @@ enum StudioIdleSelfTests {
 
         try testSelfRecordingClickObserverRouting()
         passed.append("self_recording_click_observer_routing")
+
+        try await testStoppedSessionSurfacesBeforeBackgroundExportAndAllowsRecording()
+        passed.append("stopped_session_surfaces_before_background_export_and_allows_recording")
 
         return passed
     }
@@ -326,6 +330,151 @@ enum StudioIdleSelfTests {
         box.nowUptime += 5.0
         vm.handleMenuBarAppear()
         try check(box.windowListCalls == 3 && vm.isMenuBarPresented, "Opening MenuBar after cooldown loads targets once")
+    }
+
+    @MainActor
+    private static func testStoppedSessionSurfacesBeforeBackgroundExportAndAllowsRecording() async throws {
+        let fm = FileManager.default
+        let originalRuntime = RuntimePathResolver.resolve()
+        guard let nodeURL = originalRuntime.nodeURL, let ffmpegURL = originalRuntime.ffmpegURL else {
+            throw TestFailure.failed("Node and FFmpeg are required for the fake background export lifecycle test")
+        }
+        let root = fm.temporaryDirectory.appendingPathComponent("ass-stop-background-export-\(UUID().uuidString)", isDirectory: true)
+        let sessions = root.appendingPathComponent("sessions", isDirectory: true)
+        try fm.createDirectory(at: sessions, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let fakeCapture = root.appendingPathComponent("fake-agent-capture")
+        let captureScript = #"""
+        #!/bin/sh
+        out=""
+        while [ "$#" -gt 0 ]; do
+          if [ "$1" = "--out" ]; then out="$2"; shift 2; else shift; fi
+        done
+        [ -n "$out" ] || exit 2
+        mkdir -p "$out/media"
+        sid=$(basename "$out")
+        printf '{"type":"ready","sessionId":"%s","outDir":"%s","geometryEpoch":1}\n' "$sid" "$out"
+        while IFS= read -r line; do
+          case "$line" in *'"op":"stop"'*) break;; esac
+        done
+        cat > "$out/manifest.json" <<EOF
+        {
+          "schemaVersion":1,"sessionId":"$sid","createdAt":"2026-12-02T00:00:00Z",
+          "durationMs":20000,"fps":30,"sourceWidth":640,"sourceHeight":360,"scaleFactor":1,
+          "window":{"windowId":1,"pid":999,"appName":"Synthetic","bundleId":"test.synthetic",
+            "title":"Synthetic target","bounds":{"x":0,"y":0,"w":640,"h":360},"isOnScreen":true,"layer":0},
+          "showsCursor":false,"mediaPath":"media/screen.mov","eventsPath":"events.jsonl","captureMode":"window"
+        }
+        EOF
+        "$FFMPEG_BIN" -nostdin -v error -f lavfi -i color=c=black:s=320x180:r=10:d=1 -c:v libx264 -pix_fmt yuv420p "$out/media/screen.mov" || exit 3
+        : > "$out/events.jsonl"
+        printf '{"type":"stopped","manifestPath":"%s/manifest.json"}\n' "$out"
+        """#
+        try Data(captureScript.utf8).write(to: fakeCapture)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCapture.path)
+
+        let exportScript = root.appendingPathComponent("fake-export.js")
+        let js = #"""
+        const fs = require("node:fs");
+        const path = require("node:path");
+        const args = process.argv.slice(2);
+        const sessionDir = args[args.indexOf("--session-dir") + 1];
+        const manifestPath = path.join(sessionDir, "manifest.json");
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+        const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+        (async () => {
+          fs.writeFileSync(path.join(sessionDir, ".test-export-started"), "started");
+          await pause(2500);
+          fs.writeFileSync(path.join(sessionDir, ".test-export-complete"), "complete");
+          console.log(JSON.stringify({
+            ok: true, sessionId: manifest.sessionId, sessionDir, manifestPath,
+            durationMs: manifest.durationMs, sourceDurationMs: manifest.durationMs,
+            editedDurationMs: manifest.durationMs, eventCount: 0, zoomSegmentCount: 0, maskCount: 0,
+            encoder: "synthetic", planningMs: 1, encodingMs: 2500
+          }));
+        })().catch(error => { console.error(error); process.exit(1); });
+        """#
+        try Data(js.utf8).write(to: exportScript)
+
+        let envKeys = ["AGENT_CAPTURE_BIN", "SESSIONS_DIR", "EXPORT_SESSION_SCRIPT", "NODE_BIN", "FFMPEG_BIN"]
+        let oldEnvironment = ProcessInfo.processInfo.environment
+        setenv("AGENT_CAPTURE_BIN", fakeCapture.path, 1)
+        setenv("SESSIONS_DIR", sessions.path, 1)
+        setenv("EXPORT_SESSION_SCRIPT", exportScript.path, 1)
+        setenv("NODE_BIN", nodeURL.path, 1)
+        setenv("FFMPEG_BIN", ffmpegURL.path, 1)
+        defer {
+            for key in envKeys {
+                if let old = oldEnvironment[key] { setenv(key, old, 1) }
+                else { unsetenv(key) }
+            }
+        }
+
+        let window = StudioWindowInfo(
+            windowId: 1, pid: 999, appName: "Synthetic", bundleId: "test.synthetic", title: "Synthetic target",
+            bounds: StudioRectBox(x: 0, y: 0, w: 640, h: 360), isOnScreen: true, layer: 0
+        )
+        let deps = StudioViewModelDependencies(
+            checkPermissions: { StudioPermissionStatus(screenRecording: true, accessibility: true) },
+            listWindows: { [window] },
+            listDisplays: { [] },
+            uptime: { ProcessInfo.processInfo.systemUptime },
+            selfPid: { 888 }
+        )
+        let viewModel = StudioViewModel(startControlServer: false, observeAppLifecycle: false, dependencies: deps)
+        viewModel.refreshWindows()
+        viewModel.selectedWindowId = window.windowId
+        viewModel.autoFocusOnClick = false
+        viewModel.showClickEffects = false
+        viewModel.autoExportOnStop = true
+        viewModel.startRecording()
+
+        for _ in 0..<200 where !viewModel.recordingState.isRecording {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard case .recording(let firstSessionId, _) = viewModel.recordingState else {
+            throw TestFailure.failed("Fake capture process did not reach recording state")
+        }
+        viewModel.stopRecording()
+
+        for _ in 0..<300 where !viewModel.sessions.contains(where: { $0.sessionId == firstSessionId }) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard let savedSession = viewModel.sessions.first(where: { $0.sessionId == firstSessionId }) else {
+            throw TestFailure.failed("Stopped source session was not surfaced before export")
+        }
+        try check(fm.fileExists(atPath: savedSession.rawVideoURL.path), "Saved original must be visible and exist while export runs")
+
+        let exportStarted = savedSession.sessionDir.appendingPathComponent(".test-export-started")
+        let exportComplete = savedSession.sessionDir.appendingPathComponent(".test-export-complete")
+        for _ in 0..<200 where !fm.fileExists(atPath: exportStarted.path) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try check(fm.fileExists(atPath: exportStarted.path), "Background export script did not start")
+        try check(!fm.fileExists(atPath: exportComplete.path), "Fake export must remain pending for the concurrency assertion")
+        try check(!viewModel.recordingState.isBusy, "Recorder must return to idle while export remains pending")
+
+        viewModel.autoExportOnStop = false
+        viewModel.startRecording()
+        for _ in 0..<200 where !viewModel.recordingState.isRecording {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try check(viewModel.recordingState.isRecording, "A second recording must start before the previous export finishes")
+        try check(!fm.fileExists(atPath: exportComplete.path), "The previous export finished before a second recording could start")
+        viewModel.stopRecording()
+        for _ in 0..<300 where viewModel.recordingState.isBusy {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        for _ in 0..<400 where !fm.fileExists(atPath: exportComplete.path) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try check(fm.fileExists(atPath: exportComplete.path), "Background export did not finish after the lifecycle assertion")
+        for _ in 0..<300 where viewModel.isExportingSession {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try check(!viewModel.isExportingSession, "View model must finish export state cleanup before the fixture is removed")
     }
 
     @MainActor

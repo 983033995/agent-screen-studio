@@ -13,6 +13,8 @@ export interface Point2D {
 export interface PermissionStatus {
   screenRecording: boolean;
   accessibility: boolean;
+  /** Absent for older native helpers. */
+  microphone?: boolean;
 }
 
 export interface WindowInfo {
@@ -56,6 +58,21 @@ export interface GeometryEpochInfo {
   scaleFactor: number;
 }
 
+export type RecordingAudioSource = "system" | "microphone";
+
+export interface RecordingAudioTrack {
+  source: RecordingAudioSource;
+  index: number;
+}
+
+/** Optional independently captured camera movie. Offset is relative to screen-video t=0. */
+export interface RecordingCameraTrack {
+  /** Session-relative camera movie path. */
+  mediaPath: string;
+  /** First camera frame position on the screen recording source clock. */
+  startOffsetMs: number;
+}
+
 export interface SessionManifest {
   schemaVersion: number;
   sessionId: string;
@@ -71,6 +88,8 @@ export interface SessionManifest {
   window: WindowInfo;
   showsCursor: boolean;
   mediaPath: string;
+  audioTracks?: RecordingAudioTrack[];
+  cameraTrack?: RecordingCameraTrack;
   eventsPath: string;
   geometryEpochs?: GeometryEpochInfo[];
   captureMode?: CaptureMode;
@@ -143,6 +162,23 @@ export interface RecordFatalMessage {
   error: RecordErrorInfo;
 }
 
+export interface RecordAudioWarningMessage {
+  type: "audio_warning";
+  source: RecordingAudioSource;
+  status: "interrupted" | "resumed";
+}
+
+export interface RecordCameraWarningMessage {
+  type: "camera_warning";
+  message: string;
+  interrupted: boolean;
+}
+
+export interface RecordCameraPreviewWarningMessage {
+  type: "camera_preview_warning";
+  message: string;
+}
+
 export interface RecordResultMessage<T = unknown> {
   type: "result";
   requestId: string | null;
@@ -161,6 +197,9 @@ export interface RecordStoppedMessage {
 export type RecordStdoutMessage =
   | RecordReadyMessage
   | RecordFatalMessage
+  | RecordAudioWarningMessage
+  | RecordCameraWarningMessage
+  | RecordCameraPreviewWarningMessage
   | RecordResultMessage
   | RecordStoppedMessage;
 
@@ -229,7 +268,17 @@ export interface MaskRegion {
   label?: string;
 }
 
+/** Optional privacy-track.json; rows use the uncut source clock and top-left origin. */
+export interface PrivacyTrackV1 {
+  schemaVersion: 1;
+  sessionId: string;
+  capturedMaskSeqs: number[];
+  masks: Pick<MaskRegion, "id" | "startMs" | "endMs" | "bbox">[];
+}
+
 export interface CameraPlan {
+  /** If true, retain the edited zoom segments when rebuilding the rest of the plan. */
+  editorCameraPlanOverride?: boolean;
   schemaVersion: 1;
   sessionId: string;
   durationMs: number;

@@ -547,6 +547,25 @@ struct StudioDesignedInspectorContent: View {
 
     private var cameraTabContent: some View {
         VStack(alignment: .leading, spacing: 16) {
+            if isRecorder {
+                StudioWebcamLayoutPanel(layout: $viewModel.webcamRecordingLayout, isDarkMode: effectiveIsDark)
+                    .disabled(viewModel.recordingState.isBusy)
+            } else if viewModel.selectedSessionHasWebcam {
+                StudioWebcamLayoutPanel(layout: $viewModel.selectedWebcamLayout, isDarkMode: effectiveIsDark)
+                    .onChange(of: viewModel.selectedWebcamLayout) { _, _ in
+                        viewModel.saveSelectedWebcamLayout()
+                    }
+                if let session = viewModel.selectedSession,
+                   FileManager.default.fileExists(atPath: session.sessionDir.appendingPathComponent("privacy-track.json").path) {
+                    Label("脱敏轨只覆盖屏幕画面，不会遮挡摄像头画面。", systemImage: "info.circle.fill")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(StudioDesign.warningAmber)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 7)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(StudioDesign.warningAmber.opacity(0.12)))
+                }
+            }
             CameraStyleInspectorPreviewStage(
                 cameraStyle: viewModel.cameraStyle,
                 wallpaper: viewModel.wallpaper,
@@ -816,6 +835,182 @@ struct StudioDesignedInspectorContent: View {
         let secs = (clamped % 60_000) / 1000
         let tenths = (clamped % 1000) / 100
         return String(format: "%02d:%02d.%01d", mins, secs, tenths)
+    }
+}
+
+private struct StudioWebcamLayoutPanel: View {
+    @Binding var layout: StudioWebcamLayout
+    let isDarkMode: Bool
+
+    private var primaryText: Color { isDarkMode ? StudioDesign.darkTextPrimary : StudioDesign.lightTextPrimary }
+    private var secondaryText: Color { isDarkMode ? StudioDesign.darkTextSecondary : StudioDesign.lightTextSecondary }
+    private var well: Color { isDarkMode ? StudioDesign.darkTrackRecess : StudioDesign.lightWellBg }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text("摄像头画中画")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(primaryText)
+                Spacer()
+                Text("\(Int(layout.size * 100))% 宽")
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(secondaryText)
+            }
+
+            preview
+                .frame(maxWidth: .infinity)
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .accessibilityLabel("摄像头画中画布局预览")
+
+            HStack(spacing: 6) {
+                ForEach(StudioWebcamShape.allCases) { shape in
+                    Button {
+                        layout.shape = shape
+                    } label: {
+                        Text(shape.title)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(layout.shape == shape ? StudioDesign.actionBlue.opacity(isDarkMode ? 0.22 : 0.12) : well)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(shape.title)
+                    .accessibilityAddTraits(layout.shape == shape ? .isSelected : [])
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text("大小").font(.system(size: 10.5)).foregroundStyle(secondaryText)
+                    Spacer()
+                    Text("\(Int(layout.size * 100))%").font(.system(size: 10, design: .monospaced)).foregroundStyle(secondaryText)
+                }
+                Slider(value: $layout.size, in: 0.12...0.50, step: 0.01)
+                    .controlSize(.small)
+                HStack {
+                    Text("圆角").font(.system(size: 10.5)).foregroundStyle(secondaryText)
+                    Spacer()
+                    Text("\(Int(layout.cornerRadius * 100))%").font(.system(size: 10, design: .monospaced)).foregroundStyle(secondaryText)
+                }
+                Slider(value: $layout.cornerRadius, in: 0...0.50, step: 0.025)
+                    .controlSize(.small)
+                    .disabled(layout.shape == .circle)
+                if layout.shape == .circle {
+                    Text("圆形保持 1:1，原始画面会居中裁切")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(secondaryText)
+                }
+            }
+
+            HStack(spacing: 6) {
+                ForEach(StudioWebcamPosition.allCases) { position in
+                    Button {
+                        layout.position = position
+                    } label: {
+                        Image(systemName: symbol(for: position))
+                            .font(.system(size: 11, weight: .medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(layout.position == position ? StudioDesign.actionBlue.opacity(isDarkMode ? 0.22 : 0.12) : well)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help(position.title)
+                    .accessibilityLabel(position.title)
+                }
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isDarkMode ? StudioDesign.darkElevatedBg : StudioDesign.lightWellBg)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(isDarkMode ? StudioDesign.darkHairline : Color.black.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private var preview: some View {
+        GeometryReader { geometry in
+            let size = layout.normalized.size
+            let bubbleWidth = geometry.size.width * size
+            let bubbleHeight = bubbleWidth * 9 / 16
+            ZStack(alignment: alignment(for: layout.position)) {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [StudioDesign.actionBlue.opacity(0.20), well],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .overlay {
+                        VStack(spacing: 5) {
+                            Image(systemName: "macwindow")
+                                .font(.system(size: 17, weight: .light))
+                            Text("屏幕画面").font(.system(size: 9, weight: .medium))
+                        }
+                        .foregroundStyle(secondaryText.opacity(0.8))
+                    }
+                cameraBubble(width: bubbleWidth, height: bubbleHeight)
+                    .padding(geometry.size.width * 0.025)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+    }
+
+    @ViewBuilder
+    private func cameraBubble(width: CGFloat, height: CGFloat) -> some View {
+        let artwork = LinearGradient(
+            colors: [Color.indigo.opacity(0.9), Color.purple.opacity(0.9)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        if layout.shape == .circle {
+            Circle()
+                .fill(artwork)
+                .overlay {
+                    Image(systemName: "person.crop.circle.fill")
+                        .font(.system(size: min(20, width * 0.28), weight: .regular))
+                        .foregroundStyle(.white.opacity(0.95))
+                }
+                .frame(width: width, height: width)
+        } else {
+            RoundedRectangle(cornerRadius: min(height, width) * layout.normalized.cornerRadius, style: .continuous)
+                .fill(artwork)
+                .overlay {
+                    Image(systemName: "person.crop.rectangle.fill")
+                        .font(.system(size: min(20, width * 0.28), weight: .regular))
+                        .foregroundStyle(.white.opacity(0.95))
+                }
+                .frame(width: width, height: height)
+        }
+    }
+
+    private func alignment(for position: StudioWebcamPosition) -> Alignment {
+        switch position {
+        case .topLeft: .topLeading
+        case .topRight: .topTrailing
+        case .bottomLeft: .bottomLeading
+        case .bottomRight: .bottomTrailing
+        }
+    }
+
+    private func symbol(for position: StudioWebcamPosition) -> String {
+        switch position {
+        case .topLeft: "arrow.up.left.square"
+        case .topRight: "arrow.up.right.square"
+        case .bottomLeft: "arrow.down.left.square"
+        case .bottomRight: "arrow.down.right.square"
+        }
     }
 }
 

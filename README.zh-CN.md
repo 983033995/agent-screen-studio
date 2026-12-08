@@ -74,6 +74,8 @@ https://github.com/user-attachments/assets/59bcc8e3-a9ba-4f98-a2f5-edf611926e33
 
 ## 核心功能特性
 
+- **停止即保存**：原片落盘后即可在「成片与会话」打开工程或继续录制。自动生成 MP4 在后台运行，导出失败可以从原会话重试。
+- **摄像头画中画**：在录制页打开摄像头并选择设备。开始录制后，独立浮窗会显示实际写入相机轨道的画面；等待首帧或断流时会显示状态。「运镜 → 摄像头画中画 → 形状」可以选择圆形或圆角矩形。圆形会居中裁切人像，矩形保留原始宽高比。两种形状均可调整大小和四角位置；带摄像头轨的会话也可以录后修改并重新导出。若启用了摄像头却没有保存人像轨，会话详情会提示。屏幕上的脱敏遮罩不会遮盖独立摄像头轨。
 - **原生零第三方依赖采集 (`native/`)**：纯 Apple 系统框架实现（`ScreenCaptureKit`、`AVFoundation`、`AVKit`、`ApplicationServices`、`CoreGraphics`、`AppKit`、`SwiftUI`、`Network`），录制无系统光标原片（`showsCursor = false`），全部事件基于单调时钟 `mach_continuous_time()` 对齐 `ptsUs`。
 - **桌面端 / 菜单栏 / 框选录制**：支持单窗口、全屏与任意显示器拖拽框选录制，支持全局快捷键（`⌃⌥⌘R` 开始/停止、`⌃⌥⌘A` 框选录制）及系统浅色/深色外观同步。
 - **7 种智能运镜风格**：`cinematic`、`snappy`、`arc`、`cut`、`steady`、`drift`、`pulse`，支持相邻点击防眩晕聚类、舒适倍率钳制与全景回拉。
@@ -171,6 +173,8 @@ open dist/AgentScreenStudio.app
 - [x] **M0**：项目骨架、统一 `Session Bundle` 协议、原生 Swift 采集/AX/驱动 CLI、运镜规划器与 Stdio MCP Server
 - [x] **M1**：原生桌面工作台与菜单栏应用、无损时间轴剪辑器、7 种运镜风格、9 款点击反馈、硬件加速 MP4 导出与便携安装包
 - [ ] **M2**：多窗口焦点切换、键盘热区自动跟踪与本地语音字幕自动烧录
+
+后续方向见[录屏竞品调研与迭代清单](docs/COMPETITOR_ROADMAP.zh-CN.md)：按优先级列出了参考产品、现有基础与每项的验收标准。
 
 ---
 

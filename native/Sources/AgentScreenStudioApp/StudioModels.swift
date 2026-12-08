@@ -5,6 +5,26 @@ import Foundation
 struct StudioPermissionStatus: Codable, Equatable, Sendable {
     let screenRecording: Bool
     let accessibility: Bool
+    let microphone: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case screenRecording
+        case accessibility
+        case microphone
+    }
+
+    init(screenRecording: Bool, accessibility: Bool, microphone: Bool = false) {
+        self.screenRecording = screenRecording
+        self.accessibility = accessibility
+        self.microphone = microphone
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        screenRecording = try values.decode(Bool.self, forKey: .screenRecording)
+        accessibility = try values.decode(Bool.self, forKey: .accessibility)
+        microphone = try values.decodeIfPresent(Bool.self, forKey: .microphone) ?? false
+    }
 }
 
 struct StudioRectBox: Codable, Equatable, Sendable {
@@ -81,6 +101,11 @@ struct StudioGeometryEpochInfo: Codable, Equatable, Sendable {
     let scaleFactor: Double
 }
 
+struct StudioRecordedCamera: Codable, Equatable, Sendable {
+    let mediaPath: String
+    let startOffsetMs: Int
+}
+
 struct StudioSessionManifest: Codable, Equatable, Sendable {
     let schemaVersion: Int
     let sessionId: String
@@ -99,6 +124,8 @@ struct StudioSessionManifest: Codable, Equatable, Sendable {
     let captureMode: String?
     let display: StudioDisplayInfo?
     let excludedBundleIds: [String]?
+    var audioTracks: [StudioAudioTrack]? = nil
+    var cameraTrack: StudioRecordedCamera? = nil
 }
 
 struct StudioFocusEvent: Codable, Equatable, Sendable {
@@ -124,6 +151,7 @@ struct StudioZoomPoint: Codable, Equatable, Sendable {
     let y: Double
     let scale: Double
     let easing: String
+    var interpolation: String? = nil
 }
 
 struct StudioZoomSegment: Codable, Equatable, Identifiable, Sendable {
@@ -440,6 +468,9 @@ struct StudioRecordLineEnvelope: Codable, Sendable {
     let manifestPath: String?
     let ok: Bool?
     let error: StudioRecordErrorPayload?
+    let source: StudioAudioSource?
+    let message: String?
+    let interrupted: Bool?
 }
 
 struct StudioSessionSummary: Identifiable, Equatable, Sendable {
@@ -459,7 +490,27 @@ struct StudioSessionSummary: Identifiable, Equatable, Sendable {
         manifest.captureMode == "display"
     }
 
+    var hasRecordedPrivacyOrUnreadableEvents = true
+    var missingRequestedCameraTrack = false
+    var blocksUnverifiedPlayback: Bool {
+        let path = sessionDir.appendingPathComponent(StudioPrivacyTrack.filename).path
+        return hasRecordedPrivacyOrUnreadableEvents || FileManager.default.fileExists(atPath: path)
+            || (try? FileManager.default.destinationOfSymbolicLink(atPath: path)) != nil
+    }
+
+    // A playback fallback is never a finished movie. Old exports have no privacy-track provenance.
+    var editedCopyURL: URL? {
+        guard !blocksUnverifiedPlayback, let editedVideoURL,
+              FileManager.default.fileExists(atPath: editedVideoURL.path),
+              editedVideoURL.resolvingSymlinksInPath().standardizedFileURL != rawVideoURL.resolvingSymlinksInPath().standardizedFileURL,
+              (try? editedVideoURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])).map({
+                  $0.isRegularFile == true && $0.isSymbolicLink == false
+              }) == true else { return nil }
+        return editedVideoURL
+    }
+
     var preferredPlaybackURL: URL? {
+        guard !blocksUnverifiedPlayback else { return nil }
         if let edited = editedVideoURL, FileManager.default.fileExists(atPath: edited.path) {
             return edited
         }
@@ -617,6 +668,7 @@ struct StudioExportOptions: Equatable, Sendable {
     var clickEffectStyle: StudioClickEffectStyle = .ring
     var sourceRanges: [StudioSourceRange]? = nil
     var fastEncode: Bool = false
+    var mutedAudioSources: Set<StudioAudioSource> = []
 }
 
 enum ClickFocusMapper {
@@ -882,15 +934,26 @@ enum StudioSessionLoader {
 
         let eventsURL = baseDir.appendingPathComponent(manifest.eventsPath).standardizedFileURL
         let eventCount: Int
-        if eventsURL.path.hasPrefix(baseDir.path),
+        let protected: Bool
+        if eventsURL.resolvingSymlinksInPath().path.hasPrefix(baseDir.resolvingSymlinksInPath().path + "/"),
            let eventsText = try? String(contentsOf: eventsURL, encoding: .utf8) {
-            eventCount = eventsText
-                .split(separator: "\n", omittingEmptySubsequences: true)
-                .count
+            let lines = eventsText.split(whereSeparator: \.isNewline)
+            eventCount = lines.count
+            protected = lines.contains { line in
+                guard let event = try? JSONDecoder().decode(StudioPrivacyTrack.Event.self, from: Data(line.utf8)) else { return true }
+                return event.phase == "mask"
+            }
         } else {
             eventCount = 0
+            protected = true
         }
 
+        // The recorder saves a layout only when a camera is requested. This
+        // also lets older sessions surface an otherwise silent missing track.
+        let requestedCamera = manifest.cameraTrack != nil
+            || fileManager.fileExists(atPath: baseDir.appendingPathComponent("camera-layout.json").path)
+        let hasCamera = manifest.cameraTrack?.mediaPath == "media/camera.mov"
+            && fileManager.fileExists(atPath: baseDir.appendingPathComponent("media/camera.mov").path)
         return StudioSessionSummary(
             sessionId: manifest.sessionId,
             sessionDir: baseDir,
@@ -900,7 +963,9 @@ enum StudioSessionLoader {
             cameraPlan: plan,
             timelineProject: timelineProject,
             eventCount: eventCount,
-            zoomSegmentCount: plan?.zoomSegments.count ?? 0
+            zoomSegmentCount: plan?.zoomSegments.count ?? 0,
+            hasRecordedPrivacyOrUnreadableEvents: protected,
+            missingRequestedCameraTrack: requestedCamera && !hasCamera
         )
     }
 }

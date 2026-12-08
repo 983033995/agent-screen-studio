@@ -3,8 +3,10 @@ import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { CAMERA_STYLE_PRESETS, compileTimeline, planCamera, PlannerError, type PlannerOptions } from "@agent-screen-studio/planner";
+import { applyCameraOverlayToRecipe } from "@agent-screen-studio/renderer";
+import { CAMERA_STYLE_PRESETS, compileTimeline, planCamera, parsePrivacyTrack, PlannerError, type PlannerOptions } from "@agent-screen-studio/planner";
 import type {
   AutoEditOptions,
   CameraPlan,
@@ -12,7 +14,9 @@ import type {
   ClickEffectStyle,
   ClipLook,
   FocusEvent,
+  MaskRegion,
   RenderConfig,
+  RecordingAudioSource,
   SessionManifest,
   TimelineProjectV1,
   WallpaperPreset,
@@ -37,6 +41,22 @@ export function compileExportTimeline(
   return buildTimelineProject({ manifest, plan, timeline: compileTimeline(manifest, plan, events, editOptions) });
 }
 
+export function applyEditorCameraPlanOverride(plan: CameraPlan, savedPlan: unknown): CameraPlan {
+  if (!savedPlan || typeof savedPlan !== "object") return plan;
+  const saved = savedPlan as Partial<CameraPlan>;
+  if (saved.editorCameraPlanOverride !== true) return plan;
+  if (saved.schemaVersion !== 1 || saved.sessionId !== plan.sessionId || saved.durationMs !== plan.durationMs || !Array.isArray(saved.zoomSegments)) {
+    throw new ExportSessionError("INVALID_CAMERA_PLAN", "Edited camera plan does not match this session or its duration", "camera_plan.json");
+  }
+  return { ...plan, zoomSegments: saved.zoomSegments, editorCameraPlanOverride: true };
+}
+
+export function restoreEditedCamera(sessionDir: string, plan: CameraPlan): CameraPlan {
+  const saved = path.join(sessionDir, "camera_plan.json");
+  if (!fs.existsSync(saved)) return plan;
+  return applyEditorCameraPlanOverride(plan, JSON.parse(fs.readFileSync(saved, "utf8")));
+}
+
 export interface ExportSessionOptions {
   sessionDir: string;
   encode?: boolean;
@@ -48,6 +68,7 @@ export interface ExportSessionOptions {
   renderConfig?: Partial<RenderConfig>;
   plannerOptions?: PlannerOptions;
   editOptions?: AutoEditOptions;
+  mutedAudioSources?: readonly RecordingAudioSource[];
 }
 
 export interface ExportSessionResult {
@@ -85,9 +106,44 @@ export class ExportSessionError extends Error {
   }
 }
 
+export const PRIVACY_TRACK_FILE = "privacy-track.json";
+
+export function readPrivacyTrack(dir: string, manifest: SessionManifest, events: FocusEvent[]): MaskRegion[] | undefined {
+  let raw: string;
+  try { raw = fs.readFileSync(path.join(dir, PRIVACY_TRACK_FILE), "utf8"); }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT" && !fs.lstatSync(path.join(dir, PRIVACY_TRACK_FILE), { throwIfNoEntry: false })) return undefined;
+    throw err;
+  }
+  return parsePrivacyTrack(raw, manifest, events);
+}
+/** drawbox uses source pixels: reject an unverified mapping before any output is replaced. */
+export async function verifyMaskMedia(ffprobe: string, mediaPath: string, manifest: SessionManifest, masks: MaskRegion[]) {
+  if (!masks.length) return;
+  const first = masks[0];
+  try {
+    const { stdout } = await promisify(execFile)(ffprobe, ["-v", "error", "-select_streams", "v",
+      "-show_entries", "stream=width,height,start_time,duration,sample_aspect_ratio:stream_side_data", "-of", "json", mediaPath],
+      { timeout: 15_000, maxBuffer: 65536 });
+    const videos = JSON.parse(stdout).streams;
+    const video = videos?.[0];
+    if (videos?.length !== 1 || video?.width !== manifest.sourceWidth || video.height !== manifest.sourceHeight ||
+        Number(video.start_time) !== 0 || !(Number(video.duration) > 0 && Number(video.duration) * 1000 <= manifest.durationMs + 0.001) || (video.sample_aspect_ratio && !["1:1","N/A"].includes(video.sample_aspect_ratio)) ||
+        video.side_data_list?.some((entry: { side_data_type?: string }) => entry.side_data_type === "Display Matrix")) {
+      throw new Error("视频轨数、尺寸、方向、像素比例、起点或时长与录制信息不符");
+    }
+  } catch (error) {
+    throw new PlannerError("UNVERIFIED_MASK_AFTER_GEOMETRY_CHANGE",
+      `遮罩 ${first.id}（${first.startMs}–${first.endMs} ms）：${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 const RESERVED_FILES = new Set([
+  "camera-layout.json",
+  "media/camera.mov",
   "manifest.json",
   "events.jsonl",
+  PRIVACY_TRACK_FILE,
   "camera_plan.json",
   "edit-draft.json",
   TIMELINE_PROJECT_FILE,
@@ -155,7 +211,7 @@ function writeFileAtomic(targetPath: string, content: string): void {
 
 function readEventsJsonl(eventsPath: string): FocusEvent[] {
   if (!fs.existsSync(eventsPath)) {
-    return [];
+    throw new ExportSessionError("INVALID_SESSION_EVENTS", "找不到录制事件文件，无法验证脱敏轨");
   }
   const raw = fs.readFileSync(eventsPath, "utf8");
   const lines = raw.split(/\r?\n/);
@@ -348,9 +404,9 @@ function canUseHardwareEncoder(ffmpeg: string, width: number, height: number, fp
   });
 }
 
-export function probeFirstAudioTrack(ffprobe: string, mediaPath: string): Promise<boolean> {
+function probeAudioTrackCount(ffprobe: string, mediaPath: string): Promise<number> {
   return new Promise((resolve, reject) => {
-    execFile(ffprobe, ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "json", mediaPath],
+    execFile(ffprobe, ["-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_type", "-of", "json", mediaPath],
       { timeout: 15_000, maxBuffer: 64 * 1024 }, (error, stdout, stderr) => {
         if (error) {
           reject(new ExportSessionError("FFPROBE_FAILED", `Failed to inspect source audio with ffprobe (${ffprobe}). Set FFPROBE_BIN to a matching ffprobe executable if needed. ${stderr.trim() || error.message}`));
@@ -358,12 +414,33 @@ export function probeFirstAudioTrack(ffprobe: string, mediaPath: string): Promis
         }
         try {
           const result = JSON.parse(stdout) as { streams?: Array<{ codec_type?: string }> };
-          resolve(result.streams?.some((stream) => stream.codec_type === "audio") ?? false);
+          resolve(result.streams?.filter((stream) => stream.codec_type === "audio").length ?? 0);
         } catch (err) {
           reject(new ExportSessionError("FFPROBE_FAILED", `ffprobe returned invalid stream metadata: ${err instanceof Error ? err.message : String(err)}`));
         }
       });
   });
+}
+
+export async function selectExportAudioTracks(
+  ffprobe: string, mediaPath: string, manifest: SessionManifest,
+  mutedSources: readonly RecordingAudioSource[] = [],
+): Promise<number[]> {
+  const count = await probeAudioTrackCount(ffprobe, mediaPath);
+  if (manifest.audioTracks === undefined) {
+    if (mutedSources.length) {
+      throw new ExportSessionError("AUDIO_TRACKS_UNKNOWN", "This recording has no named audio tracks to mute");
+    }
+    return count ? [0] : [];
+  }
+  const tracks = manifest.audioTracks;
+  if (!Array.isArray(tracks) || tracks.length !== count ||
+      tracks.some((track, index) => !track || track.index !== index ||
+        !["system", "microphone"].includes(track.source)) ||
+      new Set(tracks.map((track) => track.source)).size !== count) {
+    throw new ExportSessionError("INVALID_MANIFEST", "Audio track descriptors do not match the source movie", "audioTracks");
+  }
+  return tracks.filter((track) => !mutedSources.includes(track.source)).map((track) => track.index);
 }
 
 export function resolveFFprobeBin(ffmpegBin: string, explicit?: string): string {
@@ -444,19 +521,22 @@ export async function exportSessionDirectory(
   const shouldEncode = options.encode !== false;
   const ffmpegBin = options.ffmpegBin ?? process.env.FFMPEG_BIN ?? "ffmpeg";
   const ffprobeBin = resolveFFprobeBin(ffmpegBin, options.ffprobeBin);
-  const includeAudio = shouldEncode && fs.existsSync(mediaAbsPath)
-    ? await probeFirstAudioTrack(ffprobeBin, mediaAbsPath)
-    : false;
+  const audioTrackIndices = (shouldEncode || manifest.audioTracks?.length) && fs.existsSync(mediaAbsPath)
+    ? await selectExportAudioTracks(ffprobeBin, mediaAbsPath, manifest, options.mutedAudioSources)
+    : [];
 
   let plan;
   let timeline;
   let recipe;
   let scene;
   try {
-    plan = planCamera(manifest, events, options.plannerOptions);
+    plan = planCamera(manifest, events, options.plannerOptions, readPrivacyTrack(sessionDir, manifest, events));
+    plan = restoreEditedCamera(sessionDir, plan);
+    if (shouldEncode) await verifyMaskMedia(ffprobeBin, mediaAbsPath, manifest, plan.masks);
     timeline = compileExportTimeline(manifest, plan, events, options.editOptions);
-    const renderInput = { manifest, plan, timeline, config: options.renderConfig, inputPath: relInputPath, includeAudio };
-    recipe = buildFFmpegRecipe({ ...renderInput, outputPath: relOutputPath });
+    const renderInput = { manifest, plan, timeline, config: options.renderConfig, inputPath: relInputPath, audioTrackIndices };
+    recipe = await applyCameraOverlayToRecipe(buildFFmpegRecipe({ ...renderInput, outputPath: relOutputPath }),
+      timeline, sessionDir, manifest, ffprobeBin);
     scene = buildHyperFramesScene(renderInput);
   } catch (err) {
     if (err instanceof RendererError) {
@@ -561,6 +641,7 @@ function printUsage(): void {
     `  --click-effect <style>  ${CLICK_EFFECT_STYLES.join(", ")} (default: ring)`,
     "  --keep-range <ms:ms>    Append start:end[:speed:look] in playback order",
     "  --auto-trim-idle        Trim idle edges without changing the source",
+    "  --mute-audio <source>   Omit system or microphone audio (repeatable)",
     "  --idle-speedup <num>    Idle playback speed (1.5..2.5, or 1 to disable)",
     "  --trim-start-ms <num>   Hard start on the source timeline",
     "  --trim-end-ms <num>     Hard end on the source timeline",
@@ -599,6 +680,7 @@ function parseCliArgs(argv: string[]): ExportSessionOptions | "help" {
   const renderConfig: Partial<RenderConfig> = {};
   const plannerOptions: PlannerOptions = {};
   const editOptions: AutoEditOptions = {};
+  const mutedAudioSources: RecordingAudioSource[] = [];
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -700,6 +782,14 @@ function parseCliArgs(argv: string[]): ExportSessionOptions | "help" {
           ...(speed !== undefined ? { speed: Number(speed), look: look as ClipLook } : {}) });
         break;
       }
+      case "--mute-audio": {
+        const source = requireValue();
+        if (source !== "system" && source !== "microphone") {
+          throw new ExportSessionError("INVALID_ARGUMENT", "--mute-audio must be system or microphone", arg);
+        }
+        mutedAudioSources.push(source);
+        break;
+      }
       case "--auto-trim-idle":
         editOptions.autoTrimIdle = true;
         break;
@@ -745,6 +835,7 @@ function parseCliArgs(argv: string[]): ExportSessionOptions | "help" {
     outputFileName,
     ffmpegBin,
     fastEncode,
+    mutedAudioSources,
     renderConfig: Object.keys(renderConfig).length > 0 ? renderConfig : undefined,
     plannerOptions: Object.keys(plannerOptions).length > 0 ? plannerOptions : undefined,
     editOptions: Object.keys(editOptions).length > 0 ? editOptions : undefined,

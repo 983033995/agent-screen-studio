@@ -10,6 +10,7 @@ import type {
   ZoomSegment,
 } from "@agent-screen-studio/protocol";
 
+export { parsePrivacyTrack } from "./privacy-track.js";
 export { compileTimeline } from "./timeline.js";
 export { PlannerError } from "./errors.js";
 import { PlannerError } from "./errors.js";
@@ -174,27 +175,24 @@ function validateMaskGeometryMapping(
     }
   }
 
-  if (manifestEpochs.length > 1) {
-    const base = manifestEpochs[0];
-    if (base.bounds.w <= 0 || base.bounds.h <= 0 || base.scaleFactor <= 0) {
-      throw new PlannerError(
-        "UNVERIFIED_MASK_AFTER_GEOMETRY_CHANGE",
-        "Base geometryEpoch has invalid dimensions or scaleFactor for static mask mapping"
-      );
+  if (manifestEpochs.length > 0) {
+    for (const ep of manifestEpochs) {
+      if (![ep.bounds?.w, ep.bounds?.h, ep.scaleFactor].every(n => Number.isFinite(n) && n > 0)) {
+        throw new PlannerError("UNVERIFIED_MASK_AFTER_GEOMETRY_CHANGE",
+          `Geometry epoch ${ep.geometryEpoch} at ${Math.floor(ep.startPtsUs / 1000)} ms has invalid dimensions or scaleFactor`);
+      }
     }
+    const base = manifestEpochs[0];
     for (let i = 1; i < manifestEpochs.length; i++) {
       const ep = manifestEpochs[i];
       if (
-        ep.bounds.w <= 0 ||
-        ep.bounds.h <= 0 ||
-        ep.scaleFactor <= 0 ||
         Math.abs(ep.bounds.w - base.bounds.w) > 1 ||
         Math.abs(ep.bounds.h - base.bounds.h) > 1 ||
         Math.abs(ep.scaleFactor - base.scaleFactor) > 0.01
       ) {
         throw new PlannerError(
           "UNVERIFIED_MASK_AFTER_GEOMETRY_CHANGE",
-          `Geometry epoch ${ep.geometryEpoch} altered window size or scaleFactor; static privacy mask mapping cannot be verified`
+          `Geometry epoch ${ep.geometryEpoch} at ${Math.floor(ep.startPtsUs / 1000)} ms altered window size or scaleFactor; static privacy mask mapping cannot be verified`
         );
       }
     }
@@ -216,7 +214,8 @@ interface RawFocusWindow {
 export function planCamera(
   manifest: SessionManifest,
   events: FocusEvent[],
-  options: PlannerOptions = {}
+  options: PlannerOptions = {},
+  editedMasks?: MaskRegion[]
 ): CameraPlan {
   const opts = { ...DEFAULT_OPTIONS, ...options };
   const style = options.cameraStyle ?? DEFAULT_OPTIONS.cameraStyle;
@@ -242,7 +241,7 @@ export function planCamera(
   const totalDurationMs = manifestDurationMs > 0 ? manifestDurationMs : fallbackMs;
 
   // 1. 提取掩码轨、伪光标轨、overview 切断点及 geometryEpoch 边界
-  const masks: MaskRegion[] = [];
+  const masks: MaskRegion[] = editedMasks ? [...editedMasks] : [];
   const cursorTrack: CursorSample[] = [];
   const overviewCutsRaw: number[] = [];
   const epochBreaksRaw: number[] = [];
@@ -279,9 +278,11 @@ export function planCamera(
     }
 
     if (ev.phase === "mask") {
+      if (editedMasks && !editedMasks.some(mask => mask.id === `mask_${ev.seq}`)) continue;
       if (ev.space !== (manifest.captureMode === "display" ? "display_norm" : "window_norm")) {
-        throw new PlannerError("UNVERIFIED_MASK_AFTER_GEOMETRY_CHANGE", "Privacy mask space does not match the recording mode");
+        throw new PlannerError("UNVERIFIED_MASK_AFTER_GEOMETRY_CHANGE", `Privacy mask mask_${ev.seq} at ${tMs} ms: space does not match the recording mode`);
       }
+      if (editedMasks) continue;
       if (!ev.bbox) {
         throw new PlannerError(
           "INVALID_MASK_BBOX",

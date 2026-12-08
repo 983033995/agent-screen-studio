@@ -1,5 +1,7 @@
+import AppKit
 import CoreGraphics
 import Foundation
+import ImageIO
 
 private struct AppSelfTestCaseResult: Encodable {
     let name: String
@@ -25,12 +27,17 @@ enum AppSelfTest {
             ("zoom_segment_decodes_points_and_legacy_keyframes", testZoomSegmentDecoding),
             ("session_loader_reads_display_manifest_points_and_timeline_project", testDisplaySessionAndTimelineLoader),
             ("export_and_record_bridge_arguments_align_v2_cli_flags", testBridgeArguments),
+            ("webcam_layout_persists_export_contract", testWebcamLayoutPersistence),
+            ("webcam_preview_reads_fresh_frames_and_cleans_private_directory", testWebcamPreviewFeedLifecycle),
+            ("webcam_preview_safety_warning_hides_and_locks_panel_until_next_session", testWebcamPreviewSafetySuppression),
+            ("programmatic_webcam_requires_explicit_camera_device", testProgrammaticWebcamSelection),
             ("clip_draft_persists_ordered_ranges_without_changing_source", testClipDraft),
             ("clip_scrubbing_coalesces_and_preserves_the_final_seek", testClipScrub),
             ("runtime_path_resolver_prefers_environment_overrides", testRuntimePathResolver),
             ("mcp_config_uses_moved_bundle_local_tools_and_escaped_paths", testMcpConfig),
             ("icon_generator_writes_valid_png_iconset", testIconGenerator),
             ("live_dual_appearance_and_contrast", StudioDualAppearanceSelfTest.runAllChecks),
+            ("camera_editor_mutation_undo_preview_and_persistence", StudioCameraPlanEditorSelfTests.run),
             ("local_control_server_roundtrips_authenticated_http_json", testLocalControlServer),
         ] + StudioClipEditroomSelfTests.runAllSyncCases()
 
@@ -90,6 +97,25 @@ enum AppSelfTest {
         let args = ActiveCaptureSessionController.buildRecordArguments(
             target: .display(display, excludeBundleIds: [], maxPixelWidth: 3840, region: crop),
             outDir: URL(fileURLWithPath: "/unused"), fps: 30, hideCursor: false)
+        try assertCondition(!args.contains("--camera-device"), "Camera capture must remain off by default")
+        let withCamera = ActiveCaptureSessionController.buildRecordArguments(
+            target: .display(display, excludeBundleIds: [], maxPixelWidth: 3840, region: crop),
+            outDir: URL(fileURLWithPath: "/unused"), fps: 30, hideCursor: false,
+            cameraDeviceID: "synthetic-camera-id")
+        try assertCondition(withCamera.contains("--camera-device") && withCamera.contains("synthetic-camera-id"),
+                            "Explicitly selected camera must reach the capture process")
+        let previewDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AgentScreenStudio-camera-preview-\(UUID().uuidString)", isDirectory: true)
+        let withCameraPreview = ActiveCaptureSessionController.buildRecordArguments(
+            target: .display(display, excludeBundleIds: [], maxPixelWidth: 3840, region: crop),
+            outDir: URL(fileURLWithPath: "/unused"), fps: 60, hideCursor: true,
+            cameraDeviceID: "synthetic-camera-id", cameraPreviewDirectory: previewDir
+        )
+        try assertCondition(
+            zip(withCameraPreview, withCameraPreview.dropFirst())
+                .contains { $0 == StudioCameraPreviewCLIContract.previewDirectoryArgument && $1 == previewDir.path },
+            "An explicitly selected desktop camera must receive only its private preview directory"
+        )
         let bounds = ActiveCaptureSessionController.effectiveCaptureBounds(for: display, region: crop)
         try assertCondition(args.contains("--region") && args.contains("0,80,480,180"), "Reverse drag must clip to the starting screen")
         try assertCondition(bounds == .init(x: -1200, y: -220, w: 480, h: 180), "Click coordinates must use cropped global bounds")
@@ -134,6 +160,177 @@ enum AppSelfTest {
         try assertCondition(abs(refined.bbox.w - 0.2) < 0.01, "Expected AX refined width ~0.2")
     }
 
+    private static func testWebcamLayoutPersistence() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("webcam-layout-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let layout = StudioWebcamLayout(schemaVersion: 1, size: 0.37, cornerRadius: 0.25, position: .topLeft, shape: .circle)
+        try layout.save(to: root)
+        guard let loaded = StudioWebcamLayout.load(from: root) else {
+            throw NSError(domain: "AppSelfTest", code: 4, userInfo: [NSLocalizedDescriptionKey: "Persisted webcam layout did not load"])
+        }
+        try assertCondition(loaded == layout, "Camera layout JSON must roundtrip size, corner radius, position, and shape")
+        let data = try Data(contentsOf: root.appendingPathComponent("camera-layout.json"))
+        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        try assertCondition(object?["schemaVersion"] as? Int == 1 && object?["position"] as? String == "topLeft"
+                            && object?["shape"] as? String == "circle",
+                            "Camera layout must use the shared v1 manifest keys")
+
+        let legacy = #"{"schemaVersion":1,"size":0.25,"cornerRadius":0.15,"position":"bottomRight"}"#
+        let decodedLegacy = try JSONDecoder().decode(StudioWebcamLayout.self, from: Data(legacy.utf8))
+        try assertCondition(decodedLegacy.shape == .roundedRect,
+                            "Legacy camera layouts without shape must remain rounded rectangles")
+    }
+
+    @MainActor
+    private static func testWebcamPreviewFeedLifecycle() throws {
+        let feed = StudioCameraLivePreviewFeed()
+        let directory = try feed.start()
+        defer { feed.stop() }
+        let expectedRoot = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true).standardizedFileURL
+        try assertCondition(directory.deletingLastPathComponent().standardizedFileURL == expectedRoot &&
+                            directory.lastPathComponent.hasPrefix("AgentScreenStudio-camera-preview-"),
+                            "Preview directory must use the capture publisher's temporary root and stable name prefix")
+        let permissions = try FileManager.default.attributesOfItem(atPath: directory.path)
+        try assertCondition((permissions[.posixPermissions] as? NSNumber)?.intValue == 0o700,
+                            "Live preview directory must be private to this user")
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(data: nil, width: 24, height: 16, bitsPerComponent: 8, bytesPerRow: 96,
+                                      space: colorSpace, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+              let image = context.makeImage() else {
+            throw NSError(domain: "AppSelfTest", code: 7, userInfo: [NSLocalizedDescriptionKey: "Could not create preview fixture"])
+        }
+        let imageData = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(imageData, "public.jpeg" as CFString, 1, nil) else {
+            throw NSError(domain: "AppSelfTest", code: 8, userInfo: [NSLocalizedDescriptionKey: "Could not encode preview fixture"])
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            throw NSError(domain: "AppSelfTest", code: 9, userInfo: [NSLocalizedDescriptionKey: "Could not finalize preview fixture"])
+        }
+        let frameURL = directory.appendingPathComponent(StudioCameraLivePreviewFeed.latestImageName)
+        try (imageData as Data).write(to: frameURL, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: frameURL.path)
+        feed.pollLatestFrame()
+        try assertCondition(feed.image != nil && feed.status == "摄像头实时画面",
+                            "A fresh latest JPEG must appear in the live preview")
+
+        let staleDate = Date(timeIntervalSinceNow: -StudioCameraLivePreviewFeed.maximumFrameAge - 1)
+        try FileManager.default.setAttributes([.modificationDate: staleDate], ofItemAtPath: frameURL.path)
+        feed.pollLatestFrame()
+        try assertCondition(feed.image == nil && feed.status == "摄像头画面未更新",
+                            "A stale file must not be displayed as live video")
+
+        try (imageData as Data).write(to: frameURL, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: frameURL.path)
+        feed.pollLatestFrame()
+        try assertCondition(feed.image != nil && feed.status == "摄像头实时画面",
+                            "A new frame must restore preview after the producer recovers")
+        feed.receiveCameraWarning("摄像头暂时中断", interrupted: true)
+        try assertCondition(feed.image == nil && feed.status == "摄像头暂时中断",
+                            "An interruption must immediately clear the last frame")
+        try (imageData as Data).write(to: frameURL, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: frameURL.path)
+        feed.pollLatestFrame()
+        try assertCondition(feed.image == nil && feed.status == "摄像头暂时中断",
+                            "A late fresh-looking file must not revive preview before the capture recovers")
+        feed.receiveCameraWarning("摄像头画面已恢复", interrupted: false)
+        try assertCondition(feed.image == nil,
+                            "The previous JPEG must remain hidden until a frame written after recovery arrives")
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: 0.1)],
+            ofItemAtPath: frameURL.path
+        )
+        feed.pollLatestFrame()
+        try assertCondition(feed.image != nil,
+                            "The camera resumed event must allow fresh frames to appear again")
+        feed.receivePreviewWarning("摄像头预览因安全过滤未能确认而关闭。")
+        try assertCondition(feed.image == nil && feed.isDisabled && feed.status.contains("预览"),
+                            "A preview safety warning must disable preview without reusing the old frame")
+        let previewPath = directory.path
+        feed.stop()
+        try assertCondition(!feed.isActive && feed.image == nil && !FileManager.default.fileExists(atPath: previewPath),
+                            "Stopping preview must clear UI state and remove its private directory")
+
+        let cliFeed = StudioCameraLivePreviewFeed()
+        let cliDirectory = try cliFeed.start()
+        defer { cliFeed.stop() }
+        guard let agentCaptureURL = RuntimePathResolver.resolve().agentCaptureURL else {
+            throw NSError(domain: "AppSelfTest", code: 10,
+                          userInfo: [NSLocalizedDescriptionKey: "Packaged agent-capture is required to validate the preview directory contract"])
+        }
+        let process = Process()
+        let stdout = Pipe()
+        let stderr = Pipe()
+        process.executableURL = agentCaptureURL
+        process.arguments = [
+            "record", "--window-id", String(UInt32.max),
+            "--out", FileManager.default.temporaryDirectory.appendingPathComponent("preview-contract-no-session").path,
+            "--fps", "30", "--hide-cursor", "true",
+            "--camera-device", "synthetic-camera-not-opened",
+            StudioCameraPreviewCLIContract.previewDirectoryArgument, cliDirectory.path
+        ]
+        process.standardOutput = stdout
+        process.standardError = stderr
+        try process.run()
+        let cliOutput = stdout.fileHandleForReading.readDataToEndOfFile()
+        let cliError = stderr.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let cliReply = String(decoding: cliOutput + cliError, as: UTF8.self)
+        try assertCondition(process.terminationStatus != 0 && cliReply.contains("Window \(UInt32.max) not found"),
+                            "The packaged CLI must accept the app's private preview directory and stop at the deliberately missing window")
+        try assertCondition(!cliReply.contains("--camera-preview-dir must"),
+                            "The packaged CLI rejected the preview directory before the no-capture window guard")
+    }
+
+    @MainActor
+    private static func testWebcamPreviewSafetySuppression() throws {
+        let dependencies = StudioViewModelDependencies(
+            checkPermissions: { StudioPermissionStatus(screenRecording: false, accessibility: false) },
+            listWindows: { [] },
+            listDisplays: { [] },
+            uptime: { 0 },
+            selfPid: { getpid() }
+        )
+        let model = StudioViewModel(startControlServer: false, observeAppLifecycle: false, dependencies: dependencies)
+        defer { model.stopWebcamLivePreview() }
+
+        _ = try model.prepareWebcamLivePreview()
+        try assertCondition(model.isWebcamPreviewWindowVisible,
+                            "The production preview preparation must show its identifiable panel before capture starts")
+        try assertCondition(!model.canReopenWebcamPreviewWindow,
+                            "The reopen control is unnecessary while the preview panel is visible")
+
+        model.handleCameraPreviewWarning("为避免摄像头预览窗进入录屏，实时预览已关闭。")
+        try assertCondition(model.webcamPreviewFeed.isDisabled && !model.isWebcamPreviewWindowVisible,
+                            "A production preview safety warning must disable its feed and immediately order out the panel")
+        try assertCondition(!model.canReopenWebcamPreviewWindow,
+                            "The menu bar must not offer a way to re-show an unsafe preview panel")
+        model.showWebcamPreviewWindow()
+        try assertCondition(!model.isWebcamPreviewWindowVisible,
+                            "The recorder's show-preview action must remain blocked for the current recording")
+
+        _ = try model.prepareWebcamLivePreview()
+        try assertCondition(model.isWebcamPreviewWindowVisible && !model.webcamPreviewFeed.isDisabled,
+                            "Preparing the next recording must clear the prior safety lock and show a fresh preview")
+    }
+
+    private static func testProgrammaticWebcamSelection() throws {
+        let inheritedGUISelection = StudioWebcamCaptureSelection.resolve(
+            isProgrammatic: true, requestedProgrammaticDeviceID: nil,
+            guiEnabled: true, guiSelectedDeviceID: "gui-camera")
+        try assertCondition(inheritedGUISelection == nil, "Loopback recording must never inherit the GUI camera selection")
+        let explicit = StudioWebcamCaptureSelection.resolve(
+            isProgrammatic: true, requestedProgrammaticDeviceID: "api-camera",
+            guiEnabled: false, guiSelectedDeviceID: nil)
+        try assertCondition(explicit == "api-camera", "Programmatic recording must accept its explicit camera device ID")
+        let gui = StudioWebcamCaptureSelection.resolve(
+            isProgrammatic: false, requestedProgrammaticDeviceID: nil,
+            guiEnabled: true, guiSelectedDeviceID: "gui-camera")
+        try assertCondition(gui == "gui-camera", "GUI camera opt-in must use its selected device")
+    }
+
     private static func testSessionLoader() throws {
         let fm = FileManager.default
         let tmpRoot = fm.temporaryDirectory.appendingPathComponent("ass-app-selftest-\(UUID().uuidString)", isDirectory: true)
@@ -172,7 +369,7 @@ enum AppSelfTest {
         try manifestJSON.data(using: .utf8)!.write(to: sessionDir.appendingPathComponent("manifest.json"))
         try Data("stub-mov".utf8).write(to: mediaDir.appendingPathComponent("screen.mov"))
         try Data("stub-mp4".utf8).write(to: sessionDir.appendingPathComponent("screen-edited.mp4"))
-        try Data("{\"seq\":1}\n{\"seq\":2}\n".utf8).write(to: sessionDir.appendingPathComponent("events.jsonl"))
+        try Data("{\"seq\":1,\"phase\":\"mark\",\"geometryEpoch\":1,\"space\":\"window_norm\"}\n{\"seq\":2,\"phase\":\"mark\",\"geometryEpoch\":1,\"space\":\"window_norm\"}\n".utf8).write(to: sessionDir.appendingPathComponent("events.jsonl"))
 
         let planJSON = """
         {
@@ -200,6 +397,10 @@ enum AppSelfTest {
         try assertCondition(loaded[0].sessionId == "sess_unit_1", "Session ID mismatch")
         try assertCondition(loaded[0].eventCount == 2, "Expected 2 events")
         try assertCondition(loaded[0].zoomSegmentCount == 1, "Expected 1 zoom segment")
+        try assertCondition(!loaded[0].missingRequestedCameraTrack, "A screen-only session must not show a missing camera warning")
+        try StudioWebcamLayout.standard.save(to: sessionDir)
+        try assertCondition(StudioSessionLoader.loadSingleSession(at: sessionDir)?.missingRequestedCameraTrack == true,
+                            "A requested camera with no saved track should stay visible on reopening the session")
         try assertCondition(loaded[0].preferredPlaybackURL?.lastPathComponent == "screen-edited.mp4", "Expected edited MP4 as preferred playback")
     }
 
@@ -757,6 +958,8 @@ enum AppSelfTest {
             hideCursor: true
         )
         try assertCondition(recordArgs.contains("--display-id") && !recordArgs.contains("--window-id"), "Display record args mismatch")
+        try assertCondition(!recordArgs.contains(StudioCameraPreviewCLIContract.previewDirectoryArgument),
+                            "Live preview directory must remain absent when camera recording is off")
         try assertCondition(recordArgs.contains("--exclude-bundle-id") && recordArgs.contains("com.agentscreenstudio.app"), "Missing excluded bundle id arg")
         try assertCondition(recordArgs.contains("--max-pixel-width") && recordArgs.contains("3840"), "Missing max pixel width arg")
         let allVisibleArgs = ActiveCaptureSessionController.buildRecordArguments(

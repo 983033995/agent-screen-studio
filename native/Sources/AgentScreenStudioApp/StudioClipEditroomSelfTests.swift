@@ -30,8 +30,12 @@ enum StudioClipEditroomSelfTests {
 
     static func runAllAsyncCases() -> [(String, () async throws -> Void)] {
         [
+            ("privacy_copy_rechecks_recorded_masks_and_never_falls_back_to_source", testPrivacyCopy),
+            ("editroom_privacy_track_preview_save_and_rejection", testPrivacyProtection),
             ("editroom_store_undo_redo_and_coalescing", testStoreUndoRedoAndCoalescing),
             ("editroom_real_mov_composition_audio_sync_and_mp4_export", testRealCompositionAndExport),
+            ("editroom_named_audio_lanes_and_mutes", testNamedAudioLanes),
+            ("editroom_production_cross_dissolve_keeps_named_audio_sources", testProductionCrossDissolveKeepsNamedAudioSources),
             ("editroom_video_only_mov_export_succeeds_without_audio", testVideoOnlyMovExport),
             ("editroom_store_preview_persistence_export_consistency", testStoreRealPreviewPersistenceAndExport),
         ]
@@ -242,6 +246,37 @@ enum StudioClipEditroomSelfTests {
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: dir) }
 
+        let session = storeFixtureSession(in: dir)
+
+        let store = StudioClipEditorStore()
+        store.loadSession(session)
+        try await Task.sleep(for: .milliseconds(80))
+
+        store.seekExact(toSourceMs: 1500)
+        store.splitAtPlayhead()
+        try assertCondition(store.draft.clips.count == 2, "Store split failed")
+
+        store.duplicateSelectedClip()
+        try assertCondition(store.draft.clips.count == 3, "Store duplicate failed")
+
+        // Coalesced color adjustments within 700ms should produce only 1 undo step
+        var grade = StudioClipColorGrade.identity
+        grade.brightness = 0.1
+        store.setClipColorGrade(grade, forClipAt: 1, coalesce: true)
+        grade.brightness = 0.25
+        store.setClipColorGrade(grade, forClipAt: 1, coalesce: true)
+
+        let undoCountBefore = store.undoStack.count
+        store.undo()
+        try assertCondition(store.undoStack.count == undoCountBefore - 1, "Coalesced drag must undo in 1 step")
+        try assertCondition(store.draft.clips[1].colorGrade.isIdentity, "Undo should revert coalesced color drag")
+
+        store.redo()
+        try assertCondition(abs(store.draft.clips[1].colorGrade.brightness - 0.25) < 0.001, "Redo should restore coalesced color drag")
+        store.teardown()
+    }
+
+    private static func storeFixtureSession(in dir: URL) -> StudioSessionSummary {
         let manifest = StudioSessionManifest(
             schemaVersion: 1,
             sessionId: "sess_store_test",
@@ -270,7 +305,7 @@ enum StudioClipEditroomSelfTests {
             display: nil,
             excludedBundleIds: nil
         )
-        let session = StudioSessionSummary(
+        return StudioSessionSummary(
             sessionId: "sess_store_test",
             sessionDir: dir,
             manifest: manifest,
@@ -281,33 +316,353 @@ enum StudioClipEditroomSelfTests {
             eventCount: 0,
             zoomSegmentCount: 0
         )
+    }
 
+    private static func testPrivacyCopy() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("privacy-copy-test-\(UUID())")
+        let session = storeFixtureSession(in: dir)
+        try FileManager.default.createDirectory(at: session.rawVideoURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data("synthetic raw source".utf8).write(to: session.rawVideoURL)
+        let eventURL = dir.appendingPathComponent(session.manifest.eventsPath)
+        let marker = #"{"seq":3,"phase":"mask","geometryEpoch":1,"space":"window_norm","bbox":{"x":0.1,"y":0.2,"w":0.3,"h":0.4}}"#
+        try JSONEncoder().encode(session.manifest).write(to: dir.appendingPathComponent("manifest.json"))
+        try Data().write(to: eventURL)
+        func load() throws -> StudioSessionSummary {
+            guard let value = StudioSessionLoader.loadSingleSession(at: dir) else {
+                throw CaptureBridgeError.processFailed("Missing synthetic session")
+            }
+            return value
+        }
+        let copy = dir.deletingLastPathComponent().appendingPathComponent("privacy-copy-\(UUID()).mp4")
+        defer { try? FileManager.default.removeItem(at: copy) }
+        func expectCopyRefusal() async throws {
+            do {
+                try await StudioMovieExport.copyExistingEdit(in: dir, to: copy)
+            } catch is CaptureBridgeError {
+                try assertCondition(!FileManager.default.fileExists(atPath: copy.path), "Rejected copy created an output")
+                return
+            }
+            throw CaptureBridgeError.processFailed("Unverified media was copied as a finished movie")
+        }
+        let rawOnly = try load()
+        try assertCondition(rawOnly.preferredPlaybackURL == session.rawVideoURL && rawOnly.editedCopyURL == nil,
+                            "Raw playback is available, but it is never an edited copy")
+        try await expectCopyRefusal()
+        try Data(marker.utf8).write(to: eventURL)
+        try await expectCopyRefusal()
+        let stale = dir.appendingPathComponent("screen-edited.mp4")
+        try Data("synthetic previous edit".utf8).write(to: stale)
+        try await expectCopyRefusal()
+
+        // The panel can be open across a privacy edit: copy checks current files again.
+        try Data().write(to: eventURL)
+        let safe = try load()
+        try assertCondition(safe.editedCopyURL == stale, "Unprotected finished edit should be available")
+        try await StudioMovieExport.copyExistingEdit(in: dir, to: copy)
+        let copied = try Data(contentsOf: copy), expected = try Data(contentsOf: stale)
+        try assertCondition(copied == expected, "Copy must use the finished edit bytes")
+        try FileManager.default.removeItem(at: copy)
+        let trackURL = dir.appendingPathComponent(StudioPrivacyTrack.filename)
+        try Data("{broken".utf8).write(to: trackURL)
+        try assertCondition(safe.preferredPlaybackURL == nil && safe.editedCopyURL == nil,
+                            "New sidecar must invalidate even the original summary")
+        try await expectCopyRefusal()
+    }
+
+    @MainActor
+    private static func testPrivacyProtection() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("privacy-store-\(UUID())")
+        let session = storeFixtureSession(in: dir)
+        try FileManager.default.createDirectory(at: session.rawVideoURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Encode synthetic pixels in software; this preview test needs no capture or hardware encoder.
+        guard let ffmpeg = RuntimePathResolver.resolve().ffmpegURL else { throw CaptureBridgeError.processFailed("ffmpeg required for fixture") }
+        let generator = Process()
+        generator.executableURL = ffmpeg
+        generator.arguments = ["-v", "error", "-f", "lavfi", "-i", "color=red:s=320x180:r=30:d=4",
+                               "-c:v", "libx264", "-pix_fmt", "yuv420p", session.rawVideoURL.path]
+        try generator.run()
+        generator.waitUntilExit()
+        try assertCondition(generator.terminationStatus == 0, "Synthetic privacy fixture failed")
+        let eventURL = dir.appendingPathComponent(session.manifest.eventsPath)
+        let marker = #"{"seq":3,"phase":"mask","geometryEpoch":1,"space":"window_norm","bbox":{"x":0.1,"y":0.2,"w":0.3,"h":0.4}}"#
+        try JSONEncoder().encode(session.manifest).write(to: dir.appendingPathComponent("manifest.json"))
+        try Data().write(to: eventURL)
+        func load() throws -> StudioSessionSummary {
+            guard let value = StudioSessionLoader.loadSingleSession(at: dir) else {
+                throw CaptureBridgeError.processFailed("Missing synthetic session")
+            }
+            return value
+        }
+        let rawOnly = try load()
+        let thumbs = StudioSessionThumbnailLoader()
+        // Exercise delivery and eviction of a decoded thumbnail without requiring a hardware decoder.
+        guard let bitmap = CGContext(data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 16,
+                                     space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { throw CaptureBridgeError.processFailed("Synthetic thumbnail context failed") }
+        bitmap.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        bitmap.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+        guard let redImage = bitmap.makeImage() else { throw CaptureBridgeError.processFailed("Synthetic thumbnail failed") }
+        thumbs.cacheThumbnail(redImage, for: rawOnly)
+        try assertCondition(thumbs.thumbnail(for: rawOnly) != nil, "Fixture must populate the raw thumbnail cache")
+
+        try Data(marker.utf8).write(to: eventURL)
+        let masked = try load()
+        try assertCondition(masked.preferredPlaybackURL == nil && thumbs.thumbnail(for: masked) == nil,
+                            "Recording mask must hide even a previously cached raw thumbnail")
+        thumbs.ensureLoaded(for: [masked])
+        thumbs.cacheThumbnail(redImage, for: masked)
+        try assertCondition(thumbs.thumbnails.isEmpty, "Protected cache entry must be evicted")
         let store = StudioClipEditorStore()
+        defer { store.teardown() }
         store.loadSession(session)
+        for _ in 0..<150 where store.isLoadingDraft || store.isLoadingMedia { try await Task.sleep(for: .milliseconds(20)) }
+        guard let original = store.privacyTrack else { throw CaptureBridgeError.processFailed("Missing captured track") }
+        try assertCondition(store.loadedMedia != nil && original.masks.count == 1 && !store.permitsRawFrames, "Valid media with a recorded mask must stay protected")
+        var empty = original
+        empty.masks = []
+        try store.savePrivacy(empty, replacing: original)
+        store.setPreviewStitched(true) // may already have queued a raw player item
+        var corrected = original
+        corrected.masks[0].startMs = 400
+        corrected.masks[0].endMs = 900
+        corrected.masks[0].bbox = .init(x: 0.6, y: 0.1, w: 0.2, h: 0.2)
+        try store.savePrivacy(corrected, replacing: empty)
+        store.setPreviewStitched(false)
+        store.retryStitchedPreview()
         try await Task.sleep(for: .milliseconds(80))
+        try assertCondition(store.privacyTrack == corrected && !store.permitsRawFrames && store.player.currentItem == nil && store.mediaError != nil,
+                            "Restored masks must close both previews and invalidate queued raw frames")
+        try Data("{broken".utf8).write(to: dir.appendingPathComponent(StudioPrivacyTrack.filename))
+        store.reloadPrivacy()
+        var rendered = false
+        store.exportEditedMP4(render: { _ in rendered = true; return session.rawVideoURL })
+        try assertCondition(!rendered && !store.isExportingMP4 && store.privacyReadError != nil && store.actionProblem != nil && !store.permitsRawFrames,
+                            "Unreadable track must refuse export and preview")
+    }
 
-        store.seekExact(toSourceMs: 1500)
-        store.splitAtPlayhead()
-        try assertCondition(store.draft.clips.count == 2, "Store split failed")
+    private static func testNamedAudioLanes() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("editroom-audio-lanes-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let dualURL = dir.appendingPathComponent("dual.mov")
+        let process = Process()
+        process.executableURL = RuntimePathResolver.resolve().ffmpegURL ?? URL(fileURLWithPath: "/usr/bin/env")
+        let args = ["-v", "error", "-f", "lavfi", "-i", "color=size=64x64:rate=30:duration=3",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3",
+                    "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=3",
+                    "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "libx264", "-c:a", "aac", dualURL.path]
+        process.arguments = process.executableURL?.path == "/usr/bin/env" ? ["ffmpeg"] + args : args
+        try process.run()
+        process.waitUntilExit()
+        try assertCondition(process.terminationStatus == 0, "FFmpeg could not create the dual-track fixture")
 
-        store.duplicateSelectedClip()
-        try assertCondition(store.draft.clips.count == 3, "Store duplicate failed")
+        let descriptors = [StudioAudioTrack(source: .system, index: 0), StudioAudioTrack(source: .microphone, index: 1)]
+        let asset = AVURLAsset(url: dualURL)
+        let ids = try await StudioPlaybackAudio.trackIDs(asset: asset, descriptors: descriptors)
+        try assertCondition(Set(ids.values).count == 2, "Raw review must distinguish the original audio tracks")
+        var draft = StudioClipDraft(durationMs: 3000)
+        try draft.split(at: 1500)
+        try draft.setTransitionOut(StudioClipTransition(kind: .crossDissolve, durationMs: 200), forClipAt: 0)
+        for muted: Set<StudioAudioSource> in [[], [.system], [.microphone], [.system, .microphone]] {
+            let composed = try await StudioClipMediaLoader.buildEditedComposition(url: dualURL, draft: draft, fps: 30,
+                audioTracks: descriptors, mutedAudioSources: muted)
+            let lanes = try await composed.composition.loadTracks(withMediaType: .audio)
+            let expected = Set(ids.filter { !muted.contains($0.key) }.map(\.value))
+            let retained = Set(lanes.flatMap(\.segments)
+                .filter { !$0.isEmpty }.map(\.sourceTrackID))
+            try assertCondition(retained == expected && lanes.count == 2 * expected.count,
+                "Both sides of a cross dissolve must use only the retained sources")
+            try assertCondition((composed.audioMix?.inputParameters.count ?? 0) == lanes.count,
+                "Every retained lane needs the transition ramps")
+        }
+    }
 
-        // Coalesced color adjustments within 700ms should produce only 1 undo step
-        var grade = StudioClipColorGrade.identity
-        grade.brightness = 0.1
-        store.setClipColorGrade(grade, forClipAt: 1, coalesce: true)
-        grade.brightness = 0.25
-        store.setClipColorGrade(grade, forClipAt: 1, coalesce: true)
+    private static func testProductionCrossDissolveKeepsNamedAudioSources() async throws {
+        let fm = FileManager.default
+        let paths = RuntimePathResolver.resolve()
+        guard let nodeURL = paths.nodeURL, let exportScriptURL = paths.exportScriptURL,
+              let ffmpegURL = paths.ffmpegURL else {
+            throw CaptureBridgeError.processFailed("Node.js, FFmpeg, and the built export pipeline are required for the dual-audio production fixture")
+        }
+        let ffprobeURL = ffmpegURL.deletingLastPathComponent().appendingPathComponent("ffprobe")
+        guard fm.isExecutableFile(atPath: ffprobeURL.path) else {
+            throw CaptureBridgeError.processFailed("ffprobe is required to inspect production export audio stream names")
+        }
 
-        let undoCountBefore = store.undoStack.count
-        store.undo()
-        try assertCondition(store.undoStack.count == undoCountBefore - 1, "Coalesced drag must undo in 1 step")
-        try assertCondition(store.draft.clips[1].colorGrade.isIdentity, "Undo should revert coalesced color drag")
+        let dir = fm.temporaryDirectory.appendingPathComponent("editroom-production-audio-\(UUID().uuidString)", isDirectory: true)
+        let mediaDir = dir.appendingPathComponent("media", isDirectory: true)
+        try fm.createDirectory(at: mediaDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
 
-        store.redo()
-        try assertCondition(abs(store.draft.clips[1].colorGrade.brightness - 0.25) < 0.001, "Redo should restore coalesced color drag")
-        store.teardown()
+        let sourceURL = mediaDir.appendingPathComponent("dual.mov")
+        let fixture = Process()
+        fixture.executableURL = ffmpegURL
+        fixture.arguments = [
+            "-v", "error", "-f", "lavfi", "-i", "color=size=64x64:rate=30:duration=3",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3",
+            "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=3",
+            "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "libx264", "-c:a", "aac", sourceURL.path,
+        ]
+        try fixture.run()
+        fixture.waitUntilExit()
+        try assertCondition(fixture.terminationStatus == 0, "FFmpeg could not create the dual-tone production source")
+
+        let descriptors = [StudioAudioTrack(source: .system, index: 0), StudioAudioTrack(source: .microphone, index: 1)]
+        var manifest = StudioSessionManifest(
+            schemaVersion: 1,
+            sessionId: "sess_production_audio_test",
+            createdAt: "2026-12-02T00:00:00Z",
+            durationMs: 3000,
+            durationUs: 3_000_000,
+            fps: 30,
+            sourceWidth: 64,
+            sourceHeight: 64,
+            scaleFactor: 1,
+            window: StudioWindowInfo(
+                windowId: 1,
+                pid: 1,
+                appName: "TestApp",
+                bundleId: "com.test.app",
+                title: "Dual audio test",
+                bounds: StudioRectBox(x: 0, y: 0, w: 64, h: 64),
+                isOnScreen: true,
+                layer: 0
+            ),
+            showsCursor: false,
+            mediaPath: "media/dual.mov",
+            eventsPath: "events.jsonl",
+            geometryEpochs: nil,
+            captureMode: "window",
+            display: nil,
+            excludedBundleIds: nil
+        )
+        manifest.audioTracks = descriptors
+        try JSONEncoder().encode(manifest).write(to: dir.appendingPathComponent("manifest.json"))
+        try Data().write(to: dir.appendingPathComponent("events.jsonl"))
+
+        var draft = StudioClipDraft(durationMs: 3000)
+        try draft.split(at: 1500)
+        try draft.setTransitionOut(StudioClipTransition(kind: .crossDissolve, durationMs: 200), forClipAt: 0)
+        try assertCondition(draft.hasVideoCompositionEffects, "Fixture must select the native two-stage production render")
+
+        let expectedHandlers: [[String]] = [["system", "microphone"], ["microphone"], ["system"], []]
+        let expectedSources: [Set<StudioAudioSource>] = [[], [.system], [.microphone], [.system, .microphone]]
+        for (muted, handlers) in zip(expectedSources, expectedHandlers) {
+            var options = StudioExportOptions()
+            options.resolution = .hd720p
+            options.fps = 30
+            options.mutedAudioSources = muted
+            let response = try await StudioMovieExport.render(
+                nodeURL: nodeURL,
+                exportScriptURL: exportScriptURL,
+                ffmpegURL: ffmpegURL,
+                sessionDir: dir,
+                options: options,
+                draft: draft
+            )
+            guard let outputPath = response.encodedVideoPath else {
+                throw CaptureBridgeError.processFailed("Production render did not return the final MP4 path")
+            }
+            let outputURL = URL(fileURLWithPath: outputPath)
+            let probe = try runMediaTool(ffprobeURL, arguments: [
+                "-v", "error", "-show_entries", "stream=codec_type:stream_tags=handler_name,title",
+                "-of", "json", outputURL.path,
+            ])
+            guard let json = try JSONSerialization.jsonObject(with: probe) as? [String: Any],
+                  let streams = json["streams"] as? [[String: Any]] else {
+                throw CaptureBridgeError.processFailed("ffprobe returned invalid stream metadata for production output")
+            }
+            let audio = streams.filter { ($0["codec_type"] as? String) == "audio" }
+            let actualHandlers = audio.compactMap { stream -> String? in
+                let tags = stream["tags"] as? [String: String]
+                return tags?["handler_name"] ?? tags?["title"]
+            }
+            try assertCondition(actualHandlers == handlers,
+                "Final production MP4 must preserve the selected named audio sources; expected \(handlers), got \(actualHandlers)")
+
+            for (index, handler) in handlers.enumerated() {
+                let expectedFrequency = handler == "system" ? 440.0 : 880.0
+                let decoded = try await decodeTransitionAudio(outputURL, index: index)
+                let powers = tonePowers(pcm16le: decoded, frequencies: [440, 880])
+                let wantedIndex = expectedFrequency == 440 ? 0 : 1
+                let otherIndex = 1 - wantedIndex
+                try assertCondition(powers[wantedIndex] > max(1e-9, powers[otherIndex] * 8),
+                    "Final \(handler) track must decode its own \(Int(expectedFrequency))Hz tone, got power \(powers)")
+            }
+        }
+    }
+
+    // Decode the delivered audio with macOS itself. The portable FFmpeg is not
+    // required to ship a raw PCM muxer just to inspect a fraction of a second.
+    private static func decodeTransitionAudio(_ url: URL, index: Int) async throws -> Data {
+        let asset = AVURLAsset(url: url)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        guard tracks.indices.contains(index) else { throw CaptureBridgeError.invalidOutput("Missing test audio track") }
+        let reader = try AVAssetReader(asset: asset)
+        reader.timeRange = CMTimeRange(start: CMTime(value: 1270, timescale: 1000), duration: CMTime(value: 300, timescale: 1000))
+        let output = AVAssetReaderTrackOutput(track: tracks[index], outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16, AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ])
+        guard reader.canAdd(output) else { throw CaptureBridgeError.invalidOutput("Cannot read test audio track") }
+        reader.add(output)
+        guard reader.startReading() else { throw CaptureBridgeError.invalidOutput("Cannot start test audio decoder") }
+        var decoded = Data()
+        while let sample = output.copyNextSampleBuffer(), let block = CMSampleBufferGetDataBuffer(sample) {
+            let length = CMBlockBufferGetDataLength(block)
+            var packet = Data(count: length)
+            let status = packet.withUnsafeMutableBytes { bytes in
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: bytes.baseAddress!)
+            }
+            guard status == noErr else { throw CaptureBridgeError.invalidOutput("Cannot read PCM samples") }
+            decoded.append(packet)
+        }
+        guard reader.status == .completed, decoded.count >= 20_000 else {
+            throw CaptureBridgeError.invalidOutput("Incomplete decoded transition audio")
+        }
+        return decoded
+    }
+
+    private static func runMediaTool(_ executable: URL, arguments: [String]) throws -> Data {
+        let process = Process()
+        let stdout = Pipe()
+        let stderr = Pipe()
+        process.executableURL = executable
+        process.arguments = arguments
+        process.standardOutput = stdout
+        process.standardError = stderr
+        try process.run()
+        let output = stdout.fileHandleForReading.readDataToEndOfFile()
+        let errors = stderr.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw CaptureBridgeError.processFailed("\(executable.lastPathComponent) failed: \(String(decoding: errors, as: UTF8.self))")
+        }
+        return output
+    }
+
+    private static func tonePowers(pcm16le: Data, frequencies: [Double]) -> [Double] {
+        let sampleCount = pcm16le.count / MemoryLayout<Int16>.size
+        guard sampleCount > 0 else { return frequencies.map { _ in 0 } }
+        return pcm16le.withUnsafeBytes { raw in
+            frequencies.map { frequency in
+                let coefficient = 2 * cos(2 * Double.pi * frequency / 48_000)
+                var previous = 0.0
+                var previous2 = 0.0
+                for index in 0..<sampleCount {
+                    let sample = Double(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: index * 2, as: Int16.self))) / 32768
+                    let current = sample + coefficient * previous - previous2
+                    previous2 = previous
+                    previous = current
+                }
+                return max(0, previous * previous + previous2 * previous2 - coefficient * previous * previous2)
+            }
+        }
     }
 
     private static func testRealCompositionAndExport() async throws {
@@ -428,6 +783,31 @@ enum StudioClipEditroomSelfTests {
         let px2 = sampleCenterRGB(cg2)
         try assertCondition(px2.r > 180 && px2.g < 60 && px2.b < 60,
                             "Clip 2 (duplicated RED identity) pixel mismatch: \(px2)")
+
+        // Independently decode the editor composition and encoded movie on both sides
+        // of its transitions. H.264 may change channel levels but not cut timing.
+        let previewFrames = AVAssetImageGenerator(asset: composed.composition)
+        previewFrames.videoComposition = composed.videoComposition
+        previewFrames.requestedTimeToleranceBefore = .zero
+        previewFrames.requestedTimeToleranceAfter = .zero
+        for frame: Int64 in [8, 9, 12, 14, 15, 38, 39, 40] {
+            let time = CMTime(value: frame, timescale: 30)
+            let preview = try await previewFrames.image(at: time)
+            let output = try await generator.image(at: time)
+            let p = sampleCenterRGB(preview.image), e = sampleCenterRGB(output.image)
+            let error = max(abs(Int(p.r) - Int(e.r)), abs(Int(p.g) - Int(e.g)), abs(Int(p.b) - Int(e.b)))
+            try assertCondition(abs(preview.actualTime.seconds - output.actualTime.seconds) <= 1.0 / 30 && error <= 18,
+                                "Preview/export differ at frame \(frame): preview \(p), output \(e)")
+        }
+
+        // A second render must not change the file being reviewed or the copy saved from it.
+        let firstTake = try Data(contentsOf: exportedURL)
+        let proof = try StudioMovieProof(renderedMovie: exportedURL)
+        try Data("subsequent take".utf8).write(to: exportedURL, options: .atomic)
+        let reviewedCopy = dir.appendingPathComponent("reviewed.mp4")
+        try await StudioMovieExport.copyMovie(proof.url, to: reviewedCopy, sessionDir: dir.appendingPathComponent("session"))
+        let savedTake = try Data(contentsOf: reviewedCopy)
+        try assertCondition(savedTake == firstTake, "Saving a reviewed take must copy the checked MP4 bytes without re-rendering")
     }
 
     private static func testVideoOnlyMovExport() async throws {
@@ -466,7 +846,7 @@ enum StudioClipEditroomSelfTests {
         defer { try? fm.removeItem(at: dir) }
 
         let rawMOV = mediaDir.appendingPathComponent("screen.mov")
-        try await generateSyntheticMov(url: rawMOV, includeAudio: true)
+        try await generateSyntheticMov(url: rawMOV, includeAudio: true, privacyMarker: true)
 
         let manifest = StudioSessionManifest(
             schemaVersion: 1,
@@ -508,6 +888,7 @@ enum StudioClipEditroomSelfTests {
             zoomSegmentCount: 0
         )
 
+        try Data().write(to: dir.appendingPathComponent("events.jsonl"))
         let store = StudioClipEditorStore()
         defer { store.teardown() }
         store.loadSession(session)
@@ -536,11 +917,29 @@ enum StudioClipEditroomSelfTests {
 
         try JSONEncoder().encode(manifest).write(to: dir.appendingPathComponent("manifest.json"))
         let event = #"{"seq":1,"actionId":"demo","phase":"mark","hostTimeNs":1000000000,"ptsUs":650000,"geometryEpoch":1,"space":"window_norm","bbox":{"x":0.1,"y":0.3,"w":0.2,"h":0.12},"cursor":{"x":0.2,"y":0.36},"click":true}"#
-        try Data(event.utf8).write(to: dir.appendingPathComponent("events.jsonl"))
+        try Data((event + "\n").utf8).write(to: dir.appendingPathComponent("events.jsonl"))
+        let rawFrames = AVAssetImageGenerator(asset: AVURLAsset(url: rawMOV))
+        let firstRaw = try await rawFrames.image(at: .zero).image
+        try assertCondition(try fixturePixels(firstRaw).marker > 0, "Synthetic source is missing its bright magenta privacy marker")
+        // Capture a pending stitched rebuild, then add a mask. Neither switching back to
+        // source nor retrying the stitched item may reinstall unprotected frames.
+        store.setPreviewStitched(false)
+        store.setPreviewStitched(true)
+        guard let original = store.privacyTrack else { throw CaptureBridgeError.processFailed("Missing privacy track") }
+        var protected = original
+        protected.masks = [StudioPrivacyMask(id: "marker", startMs: 0, endMs: 3000,
+                                              bbox: StudioRectBox(x: 0.07, y: 0.23, w: 0.20, h: 0.24))]
+        try store.savePrivacy(protected, replacing: original)
+        store.setPreviewStitched(false)
+        store.retryStitchedPreview()
+        await Task.yield()
+        try assertCondition(!store.permitsRawFrames && store.player.currentItem == nil && store.mediaError != nil,
+                            "Protected source, filmstrip and stitched preview must stay closed after edits and retry")
         let paths = RuntimePathResolver.resolve()
         guard let node = paths.nodeURL, let script = paths.exportScriptURL else {
             throw CaptureBridgeError.processFailed("Node.js and the built export pipeline are required for the combined export fixture")
         }
+        var reviewed: StudioMovieProof?
         store.exportEditedMP4(render: { draft in
             var options = StudioExportOptions()
             options.resolution = .hd720p
@@ -553,7 +952,7 @@ enum StudioClipEditroomSelfTests {
             try assertCondition(res.zoomSegmentCount == 1 && res.editedDurationMs == Int64(draft.keptDurationMs),
                                 "Full production render must preserve camera and edited duration")
             return URL(fileURLWithPath: res.encodedVideoPath!)
-        })
+        }, onRendered: { reviewed = $0 })
         for _ in 0..<400 where store.isExportingMP4 {
             try await Task.sleep(for: .milliseconds(30))
         }
@@ -562,9 +961,30 @@ enum StudioClipEditroomSelfTests {
         let exportedURL = dir.appendingPathComponent("screen-edited.mp4")
         try assertCondition(fm.fileExists(atPath: exportedURL.path), "screen-edited.mp4 was not exported")
         try assertCondition(!store.hasUnsavedChanges, "Export should save pending draft cleanly")
+        guard let reviewed else { throw CaptureBridgeError.processFailed("Successful proof callback was not delivered") }
+        let proofBytes = try Data(contentsOf: reviewed.url), exportBytes = try Data(contentsOf: exportedURL)
+        try assertCondition(proofBytes == exportBytes, "Proof player must receive the exact production export")
+        let encoded = AVURLAsset(url: reviewed.url)
+        let frames = AVAssetImageGenerator(asset: encoded)
+        frames.maximumSize = CGSize(width: 160, height: 90)
+        frames.requestedTimeToleranceBefore = .zero
+        frames.requestedTimeToleranceAfter = .zero
+        let frameCount = Int((try await encoded.load(.duration).seconds * 30).rounded(.down))
+        try assertCondition(frameCount > 30, "Production proof is unexpectedly short")
+        for index in 0..<frameCount {
+            let image = try await frames.image(at: CMTime(value: Int64(index), timescale: 30)).image
+            let pixels = try fixturePixels(image)
+            try assertCondition(pixels.marker == 0, "Privacy marker visible in production proof frame \(index)")
+            // The camera may correctly centre on the mask. The rest of the frame
+            // must still contain the source colours, including during transitions.
+            try assertCondition(pixels.picture > 200, "Surrounding picture missing from frame \(index): \(pixels.picture) coloured pixels")
+        }
 
         let persisted = try StudioClipDraft.load(from: dir, durationMs: 3000)
         try assertCondition(persisted == store.draft, "Persisted edit-draft.json must match active store draft")
+        try store.savePrivacy(original, replacing: protected)
+        try assertCondition(store.permitsRawFrames, "Explicit deletion must restore preview eligibility")
+
     }
 
     // MARK: - Synthetic MOV Generator & Pixel Reader
@@ -593,7 +1013,24 @@ enum StudioClipEditroomSelfTests {
         return (raw[offset], raw[offset + 1], raw[offset + 2])
     }
 
-    private static func generateSyntheticMov(url: URL, includeAudio: Bool) async throws {
+    private static func fixturePixels(_ image: CGImage) throws -> (marker: Int, picture: Int) {
+        let w = 160, h = 90
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        guard let ctx = CGContext(data: &bytes, width: w, height: h, bitsPerComponent: 8,
+            bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+        else { throw CaptureBridgeError.processFailed("Could not sample fixture pixels") }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        var marker = 0, picture = 0
+        for i in stride(from: 0, to: bytes.count, by: 4) {
+            let r = Int(bytes[i]), g = Int(bytes[i+1]), b = Int(bytes[i+2])
+            if r > 190 && g < 70 && b > 190 { marker += 1 }
+            if max(r, g, b) - min(r, g, b) > 85 { picture += 1 }
+        }
+        return (marker, picture)
+    }
+
+    private static func generateSyntheticMov(url: URL, includeAudio: Bool, privacyMarker: Bool = false) async throws {
         let width = 320
         let height = 180
         let fps = 30
@@ -757,6 +1194,9 @@ enum StudioClipEditroomSelfTests {
                                 row[px + 1] = g
                                 row[px + 2] = r
                                 row[px + 3] = 255
+                                if privacyMarker && (32..<80).contains(x) && (45..<80).contains(y) {
+                                    row[px] = 255; row[px + 1] = 0; row[px + 2] = 255
+                                }
                             }
                         }
                     }

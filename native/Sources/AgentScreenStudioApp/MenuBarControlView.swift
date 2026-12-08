@@ -21,10 +21,12 @@ struct MenuBarControlView: View {
 
             if viewModel.recordingState.isRecording {
                 recordingStateSection
+                StudioAudioInterruptionText(sources: viewModel.interruptedAudio)
             } else if isExportingState {
                 exportingStateSection
             } else {
                 readyToRecordSection
+                StudioRecordingAudioControls(viewModel: viewModel)
             }
 
             if let err = viewModel.lastErrorMessage, !err.isEmpty {
@@ -354,6 +356,23 @@ struct MenuBarControlView: View {
                 .monospacedDigit()
                 .foregroundStyle(palette.surfaceTextSecondary)
 
+            if viewModel.isWebcamLivePreviewActive {
+                HStack(spacing: 8) {
+                    Label(viewModel.webcamPreviewFeed.status, systemImage: "video")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.surfaceTextSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 2)
+                    if viewModel.canReopenWebcamPreviewWindow {
+                        Button("显示预览") { viewModel.showWebcamPreviewWindow() }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.systemBlueAccent)
+                    }
+                }
+            }
+
             HStack(spacing: 8) {
                 Button {
                     viewModel.markQuickFocusAtCenterOrCursor()
@@ -470,11 +489,11 @@ struct MenuBarControlView: View {
     private func latestSessionRow(_ latest: StudioSessionSummary) -> some View {
         HStack(spacing: 10) {
             StudioSurfaceThumbnailView(
-                url: latest.preferredPlaybackURL ?? latest.rawVideoURL,
+                url: latest.preferredPlaybackURL,
                 width: 52,
                 height: 32,
                 cornerRadius: 6
-            )
+            ).id(latest.preferredPlaybackURL)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("最近会话")

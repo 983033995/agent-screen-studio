@@ -12,6 +12,7 @@ import type {
   FocusPhase,
   PermissionStatus,
   Point2D,
+  RecordingAudioSource,
   RectBox,
   WindowInfo,
 } from "@agent-screen-studio/protocol";
@@ -23,7 +24,8 @@ import {
   type ExtendedSessionManifest,
 } from "@agent-screen-studio/renderer";
 import type { RenderConfig } from "@agent-screen-studio/protocol";
-import { compileExportTimeline, probeFirstAudioTrack, resolveFFprobeBin, TIMELINE_PROJECT_FILE, writeLongFFmpegFilterScript } from "./export-session.js";
+import { PRIVACY_TRACK_FILE, readPrivacyTrack, restoreEditedCamera, verifyMaskMedia, compileExportTimeline, ExportSessionError, selectExportAudioTracks, resolveFFprobeBin, TIMELINE_PROJECT_FILE, writeLongFFmpegFilterScript } from "./export-session.js";
+import { applyCameraOverlayToRecipe } from "@agent-screen-studio/renderer";
 
 export type ActionEffect = "none" | "partial" | "applied" | "unknown";
 
@@ -86,6 +88,10 @@ export interface StartRecordingInput {
   fps: number;
   allowInput: boolean;
   hideCursor: boolean;
+  systemAudio?: boolean;
+  microphone?: boolean;
+  microphoneDeviceId?: string;
+  cameraDeviceId?: string;
 }
 
 export interface StartRecordingOutput {
@@ -144,6 +150,7 @@ export interface StopAndPlanInput {
   editOptions?: AutoEditOptions;
   outputs?: {
     renderConfig?: Partial<RenderConfig>;
+    mutedAudioSources?: RecordingAudioSource[];
     ffmpeg?: {
       recipe?: boolean;
       encode?: boolean;
@@ -291,12 +298,15 @@ function parseRectBox(raw: unknown): RectBox | undefined {
 const RESERVED_SESSION_PATHS = new Set([
   "manifest.json",
   "events.jsonl",
+  PRIVACY_TRACK_FILE,
   "camera_plan.json",
   TIMELINE_PROJECT_FILE,
   "ffmpeg-recipe.json",
   "hyperframes-scene.json",
   "media",
   "media/screen.mov",
+  "media/camera.mov",
+  "camera-layout.json",
 ]);
 
 function validateSafeEncodeOutputPath(
@@ -525,6 +535,20 @@ export class SessionManager {
       });
     }
     if (displayMode && input.allowInput) throw this.unsupportedDisplayAction();
+    if (input.microphone && !input.microphoneDeviceId) {
+      throw new McpToolError({
+        code: "INVALID_ARGUMENT",
+        message: "microphoneDeviceId is required when microphone=true; choose an ID from list-microphones",
+        retryable: false,
+      });
+    }
+    if (!input.microphone && input.microphoneDeviceId) {
+      throw new McpToolError({
+        code: "INVALID_ARGUMENT",
+        message: "microphoneDeviceId requires microphone=true",
+        retryable: false,
+      });
+    }
     fs.mkdirSync(this.opts.sessionsRoot, { recursive: true });
     const { sessionId, sessionDir } = this.createExclusiveSessionDir();
 
@@ -539,6 +563,11 @@ export class SessionManager {
       "--hide-cursor",
       String(input.hideCursor),
     ];
+    if (input.systemAudio) args.push("--system-audio");
+    if (input.cameraDeviceId) args.push("--camera-device", input.cameraDeviceId);
+    if (input.microphone && input.microphoneDeviceId) {
+      args.push("--microphone", input.microphoneDeviceId);
+    }
 
     let child: ChildProcessByStdio<Writable, Readable, Readable>;
     try {
@@ -1205,14 +1234,14 @@ export class SessionManager {
       );
       const relOutputPath = path.relative(session.sessionDir, encodedTargetPath);
       const ffprobeBin = resolveFFprobeBin(this.opts.ffmpegBin, this.opts.ffprobeBin);
-      let includeAudio = false;
-      if (shouldEncode && fs.existsSync(mediaAbsPath)) {
+      let audioTrackIndices: number[] = [];
+      if ((shouldEncode || (writeRecipe && manifest.audioTracks?.length)) && fs.existsSync(mediaAbsPath)) {
         try {
-          includeAudio = await probeFirstAudioTrack(ffprobeBin, mediaAbsPath);
+          audioTrackIndices = await selectExportAudioTracks(ffprobeBin, mediaAbsPath, manifest, input.outputs?.mutedAudioSources);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           throw new McpToolError({
-            code: "FFPROBE_FAILED",
+            code: err instanceof ExportSessionError ? err.code : "FFPROBE_FAILED",
             message,
             retryable: false,
             sessionId: session.sessionId,
@@ -1226,7 +1255,9 @@ export class SessionManager {
       let plan: ReturnType<typeof planCamera>;
       let timeline: ReturnType<typeof compileExportTimeline>;
       try {
-        plan = planner(manifest, events, input.plannerOptions);
+        plan = planner(manifest, events, input.plannerOptions, readPrivacyTrack(session.sessionDir, manifest, events));
+        plan = restoreEditedCamera(session.sessionDir, plan);
+        if (shouldEncode) await verifyMaskMedia(ffprobeBin, mediaAbsPath, manifest, plan.masks);
         timeline = compileExportTimeline(manifest, plan, events, input.editOptions);
       } catch (err) {
         if (err instanceof McpToolError) {
@@ -1255,7 +1286,7 @@ export class SessionManager {
       }
       const cameraPlanPath = path.join(session.sessionDir, "camera_plan.json");
       const timelineProjectPath = path.join(session.sessionDir, TIMELINE_PROJECT_FILE);
-      const renderInput = { manifest, plan, timeline, config: renderConfig, inputPath: relInputPath, includeAudio };
+      const renderInput = { manifest, plan, timeline, config: renderConfig, inputPath: relInputPath, audioTrackIndices };
 
       let ffmpegRecipePath: string | null = null;
       let hyperframesScenePath: string | null = null;
@@ -1263,7 +1294,8 @@ export class SessionManager {
 
       try {
         const recipe = writeRecipe || shouldEncode
-          ? buildFFmpegRecipe({ ...renderInput, outputPath: relOutputPath })
+          ? await applyCameraOverlayToRecipe(buildFFmpegRecipe({ ...renderInput, outputPath: relOutputPath }),
+              timeline, session.sessionDir, manifest, ffprobeBin)
           : undefined;
         const scene = writeScene ? buildHyperFramesScene(renderInput) : undefined;
         writeFileAtomic(cameraPlanPath, JSON.stringify(plan, null, 2) + "\n");
@@ -1747,7 +1779,7 @@ export class SessionManager {
 
   private readEventsJsonl(eventsPath: string, sessionId: string): FocusEvent[] {
     if (!fs.existsSync(eventsPath)) {
-      return [];
+      throw new McpToolError({ code: "INVALID_SESSION_EVENTS", message: "找不到录制事件文件，无法验证脱敏轨", retryable: false, sessionId });
     }
     const raw = fs.readFileSync(eventsPath, "utf8");
     const events: FocusEvent[] = [];
